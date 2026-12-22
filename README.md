@@ -245,12 +245,14 @@ Optional real-browser regressions use Playwright and a locally installed
 
 ```sh
 pip install playwright
-pytest tests/test_frontend_browser.py -q
+pytest tests/test_frontend*.py -q
 ```
 
 These checks cover delayed loading, Visual/YAML draft and scroll preservation
 during background updates, stable rule buttons and search focus, and mobile
-navigation to the relevant editor section. Realistic fixtures also cover legacy
+navigation to the relevant editor section. They also cover full-catalog entity
+search, grouped switch and selector changes, and per-device exceptions.
+Realistic fixtures cover legacy
 off-at-time rules, nested OR conditions, block labels, and folded descriptions.
 
 This catches syntax, editor contract, rule validation, dry-run, and lifecycle

@@ -54,6 +54,8 @@ class IntentionalPanel extends HTMLElement {
     this._selectedRuleId = "";
     this._selectedRuleContents = "";
     this._selectedRuleForm = null;
+    this._openTargetIntents = new WeakSet();
+    this._targetGroupCohorts = new WeakMap();
     this._editorMode = "visual";
     this._contents = "";
     this._dirty = false;
@@ -109,6 +111,7 @@ class IntentionalPanel extends HTMLElement {
   connectedCallback() { this._detached = false; globalThis.addEventListener?.("beforeunload", this._beforeUnload); }
   disconnectedCallback() {
     globalThis.removeEventListener?.("beforeunload", this._beforeUnload);
+    this._closeEntityPicker();
     clearTimeout(this._worldRefreshTimer);
     clearTimeout(this._validateTimer);
     this._worldRefreshTimer = null;
@@ -157,7 +160,6 @@ class IntentionalPanel extends HTMLElement {
         this._world = world;
         this._worldError = "";
         this._worldUpdatedAt = Date.now();
-        this._rules = this._ruleSummaries(this._document?.contents ?? this._contents, world.authored_rules || []);
       } catch (err) {
         if (request === this._loadRequest) this._worldError = err.message || String(err);
       } finally {
@@ -209,6 +211,7 @@ class IntentionalPanel extends HTMLElement {
 
   async _load() {
     const request = ++this._loadRequest;
+    this._overviewReturn = null;
     this._worldPromise = null;
     this._world = null;
     this._worldError = "";
@@ -230,7 +233,7 @@ class IntentionalPanel extends HTMLElement {
       this._document = document;
       this._documentLoading = false;
       this._contents = document.contents || "";
-      this._rules = this._ruleSummaries(this._contents, this._world?.authored_rules || []);
+      this._rules = this._ruleSummaries(this._contents);
       this._screen = "overview";
       this._selectedRuleId = "";
       this._selectedRuleContents = "";
@@ -619,6 +622,7 @@ class IntentionalPanel extends HTMLElement {
       const newerCandidate = this._candidateContents();
       const editedDuringSave = candidateFingerprint(newerCandidate) !== fingerprint;
       this._document = saved;
+      this._rules = this._ruleSummaries(saved.contents ?? candidate);
       this._contents = editedDuringSave && (this._editorMode === "document" || !this._selectedRuleId) ? newerCandidate : saved.contents || candidate;
       this._dirty = editedDuringSave;
       this._stage = editedDuringSave ? "Draft" : "Published";
@@ -876,13 +880,16 @@ class IntentionalPanel extends HTMLElement {
   }
 
   _uniqueRules() {
+    // The published document changes only on load or save. Never cache live state or an editable draft here.
+    if (this._ruleCache?.source === this._rules) return this._ruleCache.unique;
     const rules = new Map();
     for (const rule of this._rules) {
       const existing = rules.get(rule.id);
       if (existing) existing.count += 1;
       else rules.set(rule.id, { ...rule, count: 1 });
     }
-    return [...rules.values()];
+    this._ruleCache = { source: this._rules, unique: [...rules.values()] };
+    return this._ruleCache.unique;
   }
 
   _ruleSummaries(contents, normalized = []) {
@@ -890,29 +897,208 @@ class IntentionalPanel extends HTMLElement {
     return parseDocumentRuleSummaries(contents, [...(authored || []), ...normalized]);
   }
 
-  _entityOptions(domain = "") {
-    const states = this._hass?.states || {};
-    return Object.keys(states)
-      .filter((entityId) => !domain || entityId.startsWith(`${domain}.`))
-      .sort()
-      .slice(0, 800)
-      .map((entityId) => `<option value="${escapeHtml(entityId)}"></option>`)
-      .join("");
-  }
-
   _friendlyName(entityId) {
     return this._hass?.states?.[entityId]?.attributes?.friendly_name || entityId;
   }
 
+  _entityChoices() {
+    const { states = {}, entities = {}, devices = {}, areas = {} } = this._hass || {};
+    return Object.entries(states).map(([id, state]) => {
+      const attributes = state.attributes || {};
+      const entity = entities[id];
+      const device = devices[entity?.device_id];
+      const areaId = entity?.area_id || device?.area_id || attributes.area_id;
+      const area = areas[areaId]?.name || attributes.area_name || attributes.area || areaId;
+      const domain = id.split(".")[0];
+      const type = attributes.device_class || entity?.device_class || entity?.original_device_class;
+      const name = attributes.friendly_name || entity?.name || id;
+      const current = this._displayState(id, state.state);
+      const unit = ["unknown", "unavailable"].includes(state.state) ? "" : attributes.unit_of_measurement;
+      const value = [current, unit].filter(Boolean).join(" ");
+      const details = [name === id ? "" : id, area, type?.replaceAll("_", " "), domain, value].filter(Boolean).join(" · ");
+      const search = [name, id, area, areaId, domain, type, device?.name_by_user, device?.name, device?.model]
+        .join(" ").toLocaleLowerCase();
+      return { id, name, nameLower: name.toLocaleLowerCase(), details, search };
+    }).sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id));
+  }
+
+  _renderEntityPicker(label, value, focusKey, dataField, placeholder, className = "") {
+    const fieldId = `entity-field-${focusKey}`;
+    const popupId = `entity-search-${focusKey}`;
+    return `<div class="entity-picker ${className}" data-entity-picker>
+      <label class="entity-picker-label" for="${fieldId}">${escapeHtml(label)}</label>
+      <div class="entity-picker-entry">
+        <input id="${fieldId}" ${dataField} data-focus-key="${focusKey}" value="${escapeHtml(value)}"
+          placeholder="${placeholder}" autocomplete="off" autocapitalize="off" spellcheck="false">
+        <button type="button" class="secondary entity-picker-trigger" data-entity-picker-trigger
+          data-focus-key="${focusKey}-search" aria-label="Find entity for ${escapeHtml(label)}"
+          aria-controls="${popupId}" aria-expanded="false">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+            stroke-width="2" stroke-linecap="round" aria-hidden="true">
+            <circle cx="10.5" cy="10.5" r="6.5"></circle><path d="m16 16 4 4"></path>
+          </svg>
+        </button>
+      </div>
+      <div id="${popupId}" class="entity-picker-popup" data-entity-picker-popup hidden></div>
+    </div>`;
+  }
+
+  _openEntityPicker(trigger) {
+    this._closeEntityPicker();
+    const wrapper = trigger.closest("[data-entity-picker]");
+    const popup = wrapper.querySelector("[data-entity-picker-popup]");
+    const field = wrapper.querySelector("input");
+    const listId = `${popup.id}-options`;
+    popup.innerHTML = `<input role="combobox" aria-label="Search entities"
+      aria-controls="${listId}" aria-autocomplete="list" aria-expanded="true"
+      placeholder="Name, ID, area or type" autocomplete="off" autocapitalize="off" spellcheck="false">
+      <div id="${listId}" role="listbox" aria-label="Entities"></div>
+      <div class="entity-picker-status" role="status"></div>`;
+    const [query, list, status] = popup.children;
+    this._entityPicker = { wrapper, trigger, field, popup, query, list, status, choices: this._entityChoices() };
+    list.onmousedown = (event) => {
+      if (event.target.closest("[data-entity-option]")) event.preventDefault();
+    };
+    query.oninput = (event) => {
+      event.stopPropagation();
+      this._filterEntityPicker();
+    };
+    query.onchange = (event) => event.stopPropagation();
+    query.onkeydown = (event) => this._onEntityPickerKey(event);
+    popup.hidden = false;
+    trigger.setAttribute("aria-expanded", "true");
+    this._filterEntityPicker();
+    this._positionEntityPicker();
+    query.focus({ preventScroll: true });
+    popup.scrollIntoView({ block: "nearest", inline: "nearest" });
+    const viewport = this.ownerDocument.defaultView?.visualViewport;
+    if (viewport) {
+      const controller = new AbortController();
+      this._entityPicker.viewportListener = controller;
+      viewport.addEventListener("resize", () => {
+        this._positionEntityPicker();
+        popup.scrollIntoView({ block: "nearest", inline: "nearest" });
+      }, { signal: controller.signal });
+    }
+  }
+
+  _positionEntityPicker() {
+    const { wrapper, popup, list } = this._entityPicker;
+    const view = this.ownerDocument.defaultView;
+    const viewport = view.visualViewport;
+    const top = viewport?.offsetTop ?? 0;
+    const bottom = top + (viewport?.height ?? view.innerHeight);
+    const bounds = wrapper.getBoundingClientRect();
+    const roomAbove = bounds.top - top - 8;
+    const roomBelow = bottom - bounds.bottom - 8;
+    const above = roomBelow < popup.offsetHeight && roomAbove > roomBelow;
+    popup.classList.toggle("above", above);
+    const chromeHeight = popup.offsetHeight - list.offsetHeight;
+    list.style.setProperty("--entity-list-height", `${Math.max(76, (above ? roomAbove : roomBelow) - chromeHeight)}px`);
+  }
+
+  _filterEntityPicker() {
+    const picker = this._entityPicker;
+    const query = picker.query.value.toLocaleLowerCase().trim();
+    const tokens = query.split(/\s+/).filter(Boolean);
+    const matches = picker.choices.filter((choice) => tokens.every((token) => choice.search.includes(token)));
+    if (query) {
+      const rank = ({ id, nameLower }) => id === query ? 0 : nameLower === query ? 1 : 2;
+      matches.sort((a, b) => rank(a) - rank(b));
+    }
+    picker.matches = matches.slice(0, 24);
+    picker.active = -1;
+    picker.query.removeAttribute("aria-activedescendant");
+    picker.list.innerHTML = picker.matches.map(({ name, details }, index) => `
+      <div id="${picker.list.id}-${index}" role="option" aria-selected="false" data-entity-option="${index}">
+        <strong>${escapeHtml(name)}</strong>
+        <small>${escapeHtml(details)}</small>
+      </div>`).join("");
+    picker.list.scrollTop = 0;
+    picker.status.textContent = matches.length > picker.matches.length
+      ? `Showing ${picker.matches.length} of ${matches.length} entities. Refine your search.`
+      : matches.length ? `${matches.length} ${matches.length === 1 ? "match" : "matches"}` : "No matching entities";
+  }
+
+  _onEntityPickerKey(event) {
+    if (event.isComposing) return;
+    const picker = this._entityPicker;
+    if (!picker) return;
+    if (event.key === "Escape") {
+      event.preventDefault();
+      event.stopPropagation();
+      this._closeEntityPicker(true);
+    } else if (event.key === "Enter" && picker.active >= 0) {
+      event.preventDefault();
+      this._chooseEntity(picker.active);
+    } else if (["ArrowDown", "ArrowUp"].includes(event.key) && picker.matches.length) {
+      event.preventDefault();
+      picker.list.children[picker.active]?.setAttribute("aria-selected", "false");
+      picker.active = event.key === "ArrowDown"
+        ? Math.min(picker.active + 1, picker.matches.length - 1)
+        : picker.active < 0 ? picker.matches.length - 1 : Math.max(picker.active - 1, 0);
+      const option = picker.list.children[picker.active];
+      option.setAttribute("aria-selected", "true");
+      picker.query.setAttribute("aria-activedescendant", option.id);
+      option.scrollIntoView({ block: "nearest" });
+    }
+  }
+
+  _chooseEntity(index) {
+    const { field, matches } = this._entityPicker;
+    const choice = matches[index];
+    if (!choice) return;
+    this._closeEntityPicker(true);
+    if (field.value === choice.id) return;
+    field.value = choice.id;
+    field.dispatchEvent(new Event("change", { bubbles: true }));
+  }
+
+  _closeEntityPicker(restoreFocus = false) {
+    const picker = this._entityPicker;
+    if (!picker) return;
+    this._entityPicker = null;
+    picker.viewportListener?.abort();
+    picker.trigger.setAttribute("aria-expanded", "false");
+    if (restoreFocus) picker.trigger.focus({ preventScroll: true });
+    picker.popup.hidden = true;
+    picker.popup.replaceChildren();
+  }
+
+  _bindEntityPicker(preserveEditor) {
+    const picker = this._entityPicker;
+    if (picker && (!preserveEditor || !this.shadowRoot.contains(picker.popup))) this._closeEntityPicker();
+    if (this._entityPickerBound) return;
+    this._entityPickerBound = true;
+    this.shadowRoot.addEventListener("click", (event) => {
+      const trigger = event.target.closest("[data-entity-picker-trigger]");
+      if (trigger) {
+        if (trigger === this._entityPicker?.trigger) this._closeEntityPicker();
+        else this._openEntityPicker(trigger);
+      } else if (this._entityPicker) {
+        const option = event.target.closest("[data-entity-option]");
+        if (option) this._chooseEntity(Number(option.dataset.entityOption));
+        else if (!this._entityPicker.wrapper.contains(event.target)) this._closeEntityPicker();
+      }
+    });
+    this.shadowRoot.addEventListener("focusout", (event) => {
+      const current = this._entityPicker;
+      if (current?.wrapper.contains(event.target) && !current.wrapper.contains(event.relatedTarget)) this._closeEntityPicker();
+    });
+  }
+
   _ledgerRules() {
-    return buildRuleViewModels(this._uniqueRules(), this._world || {}, this._hass?.states || {});
+    const rules = this._uniqueRules();
+    this._ruleCache.prepared ??= rules.map(prepareLedgerRule);
+    return buildRuleViewModels(this._ruleCache.prepared, this._world || {}, this._hass?.states || {});
   }
 
   _renderRules(allRules = this._ledgerRules()) {
     const query = this._ruleSearch.trim().toLocaleLowerCase();
     const phase = this._rulePhaseFilter;
     const group = this._ruleGroupFilter;
-    const rules = allRules.filter(rule => (phase === "all" || rule.section === phase) && (group === "all" || rule.group === group) && [rule.id, rule.title, rule.group, rule.profile, ...(rule.definition?.labels || []), ...rule.targets.flatMap(target => [target.id, target.title])].join(" ").toLocaleLowerCase().includes(query));
+    const headings = this._ruleHeadings(allRules);
+    const rules = allRules.filter(rule => (phase === "all" || rule.section === phase) && (group === "all" || rule.group === group) && [rule.id, headings.get(rule.id), rule.title, rule.group, rule.profile, ...(rule.definition?.labels || []), ...rule.targets.flatMap(target => [target.id, target.title])].join(" ").toLocaleLowerCase().includes(query));
     if (!allRules.length && this._loadError) return `<div class="empty">Rules could not be read. Use Reload to try again.</div>`;
     if (!allRules.length && (this._loading || !this._document)) return `<div class="empty">Reading rules…</div>`;
     if (!allRules.length) return `<div class="empty">No rules yet. Use Create or import below.</div>`;
@@ -921,30 +1107,55 @@ class IntentionalPanel extends HTMLElement {
     const filtered = Boolean(query) || narrowed;
     const filters = `<div class="rule-filters"><label>Find a rule<input type="search" data-rule-search data-focus-key="rule-search" placeholder="Name, room or target" value="${escapeHtml(this._ruleSearch)}"></label><details class="rule-filter-details" data-key="filters" data-expanded="${narrowed}"${narrowed ? " open" : ""}><summary>Filters</summary><label>Status<select data-rule-phase data-focus-key="rule-phase">${[["all", "All statuses"], ["attention", "Needs attention"], ["active", "Active now"], ["waiting", "Waiting"], ["disabled", "Disabled / paused"]].map(([value, label]) => `<option value="${value}" ${phase === value ? "selected" : ""}>${label}</option>`).join("")}</select></label>${groups.length ? `<label>Group<select data-rule-group data-focus-key="rule-group"><option value="all">All groups</option>${groups.map(name => `<option value="${escapeHtml(name)}" ${group === name ? "selected" : ""}>${escapeHtml(name)}</option>`).join("")}</select></label>` : ""}</details></div>`;
     if (!rules.length) return `${filters}<div class="empty">No matching rules.</div><button class="secondary" data-action="clear-filters">Clear filters</button>`;
-    const owners = new Map();
-    for (const rule of allRules) {
-      for (const { id } of rule.targets) owners.set(id, (owners.get(id) || 0) + 1);
-    }
     const hasAttention = allRules.some(rule => rule.section === "attention");
     return filters + [["attention", "Needs attention"], ["active", "Active now"], ["waiting", "Waiting"], ["disabled", "Disabled / Paused"]].map(([key, label]) => {
       const matches = rules.filter(rule => rule.section === key);
       if (!matches.length) return "";
-      const rows = matches.map(rule => this._renderRuleRow(rule, owners)).join("");
+      const rows = matches.map(rule => this._renderRuleRow(rule, headings.get(rule.id))).join("");
       if (key === "attention") return `<section class="ledger-section" data-key="${key}" role="group" aria-label="${label}">${rows}</section>`;
-      const open = filtered || !hasAttention || matches.some(rule => this._selectedRuleId === rule.id);
+      const open = filtered || (key === "active" && !hasAttention);
       return `<details class="ledger-section" data-key="${key}" data-expanded="${filtered ? "search" : open}"${open ? " open" : ""}><summary>${label}<span>${matches.length}</span></summary>${rows}</details>`;
     }).join("");
   }
 
-  _renderRuleRow(rule, owners) {
+  _renderRuleRow(rule, heading) {
     const selected = this._selectedRuleId === rule.id;
-    return `<button class="rule${selected ? " selected" : ""}" data-rule-id="${escapeHtml(rule.id)}"${selected ? ' aria-current="true"' : ""}><span class="rule-title">${escapeHtml(this._ruleHeading(rule, owners))}</span><span class="rule-reason">${escapeHtml(this._ruleSummary(rule))}</span>${rule.group ? `<span class="rule-meta">${escapeHtml(rule.group)}</span>` : ""}</button>`;
+    return `<button class="rule${selected ? " selected" : ""}" data-rule-id="${escapeHtml(rule.id)}"${selected ? ' aria-current="true"' : ""} title="${escapeHtml(rule.title)}">
+      <span class="rule-title">${escapeHtml(heading)}</span>
+      <span class="rule-reason">${escapeHtml(this._ruleSummary(rule))}</span>
+    </button>`;
   }
 
-  _ruleHeading(rule, owners) {
-    const [target] = rule.targets;
-    if (rule.targets.length !== 1 || owners.get(target.id) > 1) return rule.title;
-    return target.title !== target.id ? target.title : rule.title;
+  _ruleHeadings(allRules) {
+    const owners = new Map();
+    for (const rule of allRules) {
+      for (const { id } of rule.targets) owners.set(id, (owners.get(id) || 0) + 1);
+    }
+    const headings = new Map(), seen = new Set(), duplicates = new Set();
+    for (const rule of allRules) {
+      const [target] = rule.targets;
+      const single = rule.targets.length === 1 && owners.get(target.id) === 1 && target.title !== target.id;
+      const heading = single ? target.title : this._shortRuleTitle(rule.id, rule.title);
+      headings.set(rule.id, heading);
+      if (seen.has(heading)) duplicates.add(heading);
+      seen.add(heading);
+    }
+    for (const [id, heading] of headings) {
+      if (duplicates.has(heading)) headings.set(id, `${heading} (${id})`);
+    }
+    return headings;
+  }
+
+  _shortRuleTitle(id, title) {
+    if (title && title !== id && title.length <= 38) return title;
+    const label = this._humanizeRuleId(id);
+    return title && title.length < label.length && title !== id ? title : label;
+  }
+
+  _humanizeRuleId(id) {
+    const words = String(id).replace(/([a-z0-9])([A-Z])/g, "$1 $2").split(/[._:\s-]+/).filter(Boolean);
+    if (!words.length) return String(id);
+    return [words[0][0].toUpperCase() + words[0].slice(1), ...words.slice(1)].join(" ");
   }
 
   _renderOverview() {
@@ -1042,11 +1253,11 @@ class IntentionalPanel extends HTMLElement {
   }
 
   _renderRuleDetail() {
-    const rule = this._ledgerRules().find((item) => item.id === this._selectedRuleId);
+    const rules = this._ledgerRules();
+    const rule = rules.find((item) => item.id === this._selectedRuleId);
     if (!rule) return this._renderOverview();
     const editorError = visualModeError(rule.block, rule.definition);
-    const [target] = rule.targets;
-    const heading = rule.targets.length === 1 && target.title !== target.id ? target.title : rule.title;
+    const heading = this._ruleHeadings(rules).get(rule.id);
     const active = this._ruleIsActive(rule);
     const matching = [], unavailable = [], remaining = [];
     for (const target of rule.targets) {
@@ -1055,7 +1266,7 @@ class IntentionalPanel extends HTMLElement {
       else if (health === "unavailable") unavailable.push(target);
       else if (rule.targets.length > 1 || !["mismatch", "unknown"].includes(health)) remaining.push(target);
     }
-    const attention = this._worldError || rule.section === "attention" || (active && matching.length < rule.targets.length) || unavailable.length > 0;
+    const attention = this._worldError || rule.section === "attention" || (active && matching.length < rule.targets.length);
     const tone = attention ? "attention" : active && matching.length ? "ok" : "neutral";
     const targetRows = targets => targets.map(target => this._renderTargetExplanation(target, rule.targets.length > 1)).join("");
     const conditions = rule.presentation.evidence.map(item => {
@@ -1068,24 +1279,31 @@ class IntentionalPanel extends HTMLElement {
     const rawConditions = rule.presentation.evidence.map(item => [item.entity, `${this._hass?.states?.[item.entity]?.state ?? "unknown"} · needs ${item.expected}`]);
     const showStatusExplanation = rule.error || ["held", "lingering"].includes(rule.phase);
     const conditionHeading = rule.blocked_by?.length ? "What blocks this rule" : active ? "Why this rule applies" : rule.section === "waiting" && rule.statusKnown ? "Why this rule is waiting" : "When this rule applies";
+    const inactiveGroup = !active && rule.targets.length > 1 && rule.section !== "attention";
     const technicalKey = escapeHtml(`rule-technical:${rule.id}`);
     const matchingKey = escapeHtml(`rule-matching:${rule.id}`);
     const historyKey = escapeHtml(`rule-reconciliation:${rule.id}`);
+    const deviceRows = `
+      ${unavailable.length ? `<section class="rule-detail-section"><h2>Unavailable</h2>${targetRows(unavailable)}</section>` : ""}
+      ${remaining.length ? `<section class="rule-detail-section"><h2>${rule.targets.length === 1 ? "Device" : "Other devices"}</h2>${targetRows(remaining)}</section>` : ""}
+      ${matching.length && rule.targets.length > 1 ? `<details class="rule-disclosure" data-key="${matchingKey}" data-focus-key="${matchingKey}"><summary data-focus-key="${matchingKey}:summary">${matching.length} matching device${matching.length === 1 ? "" : "s"}</summary>${targetRows(matching)}</details>` : ""}
+      ${this._renderCompetingRules(rule)}`;
     return `<article class="detail card rule-detail" data-key="rule-detail:${escapeHtml(rule.id)}">
       <button class="secondary back rule-detail-back" data-action="back">All rules</button>
       <div class="rule-detail-heading">${deviceIcon(rule.targets.length === 1 ? rule.targets[0].id : "")}<h1 data-focus-key="rule-detail-title" tabindex="-1">${escapeHtml(heading)}</h1></div>
       ${this._worldError ? `<div class="warning-box" role="status">${this._world ? "Live status unavailable. Showing the last snapshot." : "Live status unavailable."} <button class="secondary" data-action="refresh-world">Retry live status</button></div>` : ""}
       <p class="rule-status" data-tone="${tone}" role="status">${escapeHtml(this._ruleSummary(rule, { includeActual: true }))}</p>
-      ${unavailable.length ? `<section class="rule-detail-section"><h2>Unavailable</h2>${targetRows(unavailable)}</section>` : ""}
-      ${remaining.length ? `<section class="rule-detail-section"><h2>${rule.targets.length === 1 ? "Device" : "Other devices"}</h2>${targetRows(remaining)}</section>` : ""}
-      ${matching.length && rule.targets.length > 1 ? `<details class="rule-disclosure" data-key="${matchingKey}" data-focus-key="${matchingKey}"><summary data-focus-key="${matchingKey}:summary">${matching.length} matching device${matching.length === 1 ? "" : "s"}</summary>${targetRows(matching)}</details>` : ""}
-      ${this._renderCompetingRules(rule)}
+      ${inactiveGroup ? "" : deviceRows}
       <section class="rule-detail-section"><h2>${conditionHeading}</h2>
         ${showStatusExplanation ? `<p>${escapeHtml(explainRuleStatus(rule))}</p>` : ""}
         ${conditions.length || rule.title !== heading ? renderDetailValues([...conditions, ...(rule.title !== heading ? [["Rule", rule.title]] : [])]) : ""}
         ${!conditions.length ? `<p>${escapeHtml(describeCondition(rule))}</p>` : ""}
         ${rule.blocked_by?.length ? `<div class="actions">${rule.blocked_by.map(id => this._ruleLink(id)).join("")}</div>` : ""}
       </section>
+      ${inactiveGroup ? `<details class="rule-disclosure" data-key="inactive-devices">
+        <summary>${rule.targets.length} devices${unavailable.length ? ` · ${unavailable.length} unavailable` : ""}</summary>
+        ${deviceRows}
+      </details>` : ""}
       ${this._renderRuleAlerts(rule)}
       <details class="rule-disclosure" data-key="${technicalKey}" data-focus-key="${technicalKey}">
         <summary data-focus-key="${technicalKey}:summary">Technical details</summary>
@@ -1193,7 +1411,8 @@ class IntentionalPanel extends HTMLElement {
       const [evidence] = rule.presentation.evidence;
       const simple = evidence && condition && typeof condition === "object" && Object.keys(condition).length === 1 && Object.hasOwn(condition, evidence.entity);
       const expected = simple ? this._conditionExpected(evidence) : "";
-      const waiting = expected ? `Waiting · ${this._friendlyName(evidence.entity)} needs to be ${expected.toLocaleLowerCase()}` : rule.phaseText;
+      const waiting = expected ? `Waiting for ${this._friendlyName(evidence.entity)} · ${expected}` : rule.phaseText;
+      if (includeActual && expected && targets.length > 1) return `Waiting for ${expected}`;
       const actual = includeActual && targets.length === 1 && this._targetState(targets[0], this._targetActual(targets[0]));
       return actual ? `${actual} · ${waiting.charAt(0).toLowerCase()}${waiting.slice(1)}` : waiting;
     }
@@ -1322,7 +1541,7 @@ class IntentionalPanel extends HTMLElement {
     const hasTarget = form.intents.some(intent => intent.target.trim());
     const showTargets = isNew || hasTarget || (!alerts.length && !form.effects.length);
     const target = form.intents.length === 1 ? form.intents[0].target : "";
-    const title = isNew ? "New rule" : `Edit ${target ? this._friendlyName(target) : form.reason || form.id || "rule"}`;
+    const title = isNew ? "New rule" : `Edit ${target ? this._friendlyName(target) : this._shortRuleTitle(form.id || "rule", form.reason)}`;
     const when = !isNew && this._renderWhenShortcut(form);
     const brightness = !isNew && this._renderBrightnessShortcut(form);
     const source = this._visualRuleSource();
@@ -1418,14 +1637,20 @@ class IntentionalPanel extends HTMLElement {
   _renderWhenShortcut(form) {
     if (form.conditionMode !== "all" || form.conditions.length !== 1) return "";
     const condition = form.conditions[0];
-    if (!condition.entity.startsWith("binary_sensor.") || condition.operator !== "is" || !["on", "off"].includes(condition.value)) return "";
-    const deviceClass = this._hass?.states?.[condition.entity]?.attributes?.device_class;
-    const motion = deviceClass === "motion" || (!deviceClass && /(?:^|_)motion(?:_|$)/.test(condition.entity.split(".")[1]));
+    if (condition.operator !== "is") return "";
+    const attributes = this._hass?.states?.[condition.entity]?.attributes;
+    let options;
+    if (condition.entity.startsWith("binary_sensor.")) {
+      const motion = attributes?.device_class === "motion" || (!attributes?.device_class && /(?:^|_)motion(?:_|$)/.test(condition.entity.split(".")[1]));
+      options = [["on", motion ? "Motion detected" : "On"], ["off", motion ? "No motion" : "Off"]];
+    } else if (/^(input_select|select)\./.test(condition.entity) && Array.isArray(attributes?.options)) {
+      options = attributes.options.map(value => [value, value]);
+    }
+    if (!options?.some(([value]) => value === condition.value)) return "";
     return `<label class="field editor-control" data-edit-section="conditions" data-condition-index="0">
       <span>When <small>${escapeHtml(this._friendlyName(condition.entity))}</small></span>
       <select data-editor-shortcut="when" data-condition-field="value" data-focus-key="when-shortcut">
-        <option value="on" ${condition.value === "on" ? "selected" : ""}>${motion ? "Motion detected" : "On"}</option>
-        <option value="off" ${condition.value === "off" ? "selected" : ""}>${motion ? "No motion" : "Off"}</option>
+        ${options.map(([value, name]) => `<option value="${escapeHtml(value)}" ${condition.value === value ? "selected" : ""}>${escapeHtml(name)}</option>`).join("")}
       </select>
     </label>`;
   }
@@ -1460,10 +1685,71 @@ class IntentionalPanel extends HTMLElement {
   }
 
   _renderTargetSettings(form, hasShortcut = false) {
-    return `<section class="form-card" ${hasShortcut ? "" : 'data-edit-section="targets"'}>
+    const groups = [];
+    const cohorts = new Map();
+    for (const [index, intent] of form.intents.entries()) {
+      const {target, fields, ...application} = intent;
+      const domain = target.split(".")[0];
+      const isSwitch = ["switch", "input_boolean"].includes(domain);
+      const isSelect = ["select", "input_select"].includes(domain);
+      const fieldIndex = fields.findIndex(field => field.operator === "value" && (
+        isSwitch ? field.name === "state" && ["on", "off"].includes(field.value)
+          : isSelect && field.name === "option" && (field.valueType ?? "string") === "string"
+      ));
+      if (form.intents.length === 1 || fieldIndex < 0) {
+        groups.push({members: [index]});
+        continue;
+      }
+      const kind = isSwitch ? "switch" : "select";
+      const key = JSON.stringify([kind, fields.map(({name, operator, value, valueType}) => [name, operator, value, valueType]), application]);
+      const cohort = this._targetGroupCohorts.get(intent);
+      if (!cohorts.has(cohort)) cohorts.set(cohort, new Map());
+      const matches = cohorts.get(cohort);
+      if (!matches.has(key)) {
+        const group = {kind, fieldIndex, members: []};
+        matches.set(key, group);
+        groups.push(group);
+      }
+      matches.get(key).members.push(index);
+    }
+    // Keep an edited group or exception independent of other existing groups in this draft.
+    for (const group of groups) {
+      for (const index of group.members) this._targetGroupCohorts.set(form.intents[index], group);
+    }
+    return `<section class="form-card target-settings" ${hasShortcut ? "" : 'data-edit-section="targets"'}>
       <div class="section-title"><h3>Targets</h3><button class="secondary" data-action="add-intent">Add Target</button></div>
-      ${form.intents.map((intent, index) => this._renderIntent(intent, index)).join("")}
+      ${groups.map(group => group.kind ? this._renderTargetGroup(form.intents, group)
+        : this._renderIntent(form.intents[group.members[0]], group.members[0])).join("")}
     </section>`;
+  }
+
+  _renderTargetGroup(intents, {kind, fieldIndex, members}) {
+    const first = members[0];
+    const targets = members.map(index => intents[index]);
+    const field = targets[0].fields[fieldIndex];
+    const open = targets.some(intent => this._openTargetIntents.has(intent));
+    const label = members.length === 1 ? this._friendlyName(targets[0].target) : `${members.length} ${kind === "switch" ? "switches" : "selectors"}`;
+    const options = kind === "switch" ? [["on", "Turn on"], ["off", "Turn off"]]
+      : this._commonTargetOptions(targets, field.value);
+    const attributes = `data-target-group-value data-focus-key="target-group-${first}-value" aria-label="${escapeHtml(`Change ${label}`)}"`;
+    return `<section class="target-group" data-key="target-group:${first}" data-target-group="${members.join(",")}" data-group-field="${fieldIndex}">
+      <div class="target-group-row">
+        <button class="target-group-toggle secondary" data-action="toggle-target-group" data-focus-key="target-group-${first}-toggle" aria-expanded="${open}" aria-controls="target-group-${first}-members">${escapeHtml(label)}</button>
+        ${options.length ? `<select ${attributes}>${options.map(([value, name]) => `<option value="${escapeHtml(value)}" ${field.value === value ? "selected" : ""}>${escapeHtml(name)}</option>`).join("")}</select>`
+          : `<label class="target-group-option"><span>Set to</span><input ${attributes} value="${escapeHtml(field.value)}"></label>`}
+      </div>
+      <div id="target-group-${first}-members" class="target-group-members" ${open ? "" : "hidden"}>
+        ${open ? members.map(index => this._renderIntent(intents[index], index)).join("") : ""}
+      </div>
+    </section>`;
+  }
+
+  _commonTargetOptions(targets, current) {
+    const lists = targets.map(intent => this._hass?.states?.[intent.target]?.attributes?.options);
+    if (!lists.every(Array.isArray) || !lists[0].length) return [];
+    const choices = lists[0].filter(option => typeof option === "string" && lists.every(list => list.includes(option)));
+    if (!choices.includes(current)) return [];
+    return [...new Set(choices)].map(option => [option, `Set to ${capitalize(option)}`]);
   }
 
   _renderAlertForm(alert, alertIndex) {
@@ -1479,7 +1765,7 @@ class IntentionalPanel extends HTMLElement {
     const friendlyName = this._friendlyName(condition.entity);
     return `
       <div class="row condition-row" data-${prefix}-index="${index}">
-        <label><span>${friendlyName && friendlyName !== condition.entity ? escapeHtml(friendlyName) : "Entity"}</span><input data-${prefix}-field="entity" data-focus-key="${prefix}-${index}-entity" value="${escapeHtml(condition.entity)}" list="entity-list" placeholder="binary_sensor.room_presence"></label>
+        ${this._renderEntityPicker(friendlyName && friendlyName !== condition.entity ? friendlyName : "Entity", condition.entity, `${prefix}-${index}-entity`, `data-${prefix}-field="entity"`, "binary_sensor.room_presence")}
         <label><span>Operator</span>${operatorSelect(`data-${prefix}-field="operator" data-focus-key="${prefix}-${index}-operator"`, condition.operator)}</label>
         <label><span>Value</span><input data-${prefix}-field="value" data-focus-key="${prefix}-${index}-value" value="${escapeHtml(condition.value)}" placeholder="on"></label>
          <button class="icon secondary" data-action="remove-${prefix}" data-index="${index}" aria-label="Remove ${prefix}">×</button>
@@ -1497,15 +1783,16 @@ class IntentionalPanel extends HTMLElement {
 
   _renderIntent(intent, index) {
     const friendlyName = this._friendlyName(intent.target);
+    const applicationOpen = this.shadowRoot.querySelector(`details[data-focus-key="intent-${index}-application"]`)?.open;
     return `
-      <div class="subcard" data-intent-index="${index}">
+      <div class="subcard" data-key="intent:${index}" data-intent-index="${index}">
         <div class="subcard-head">
-           <label class="target-field"><span class="editor-target-name">${friendlyName && friendlyName !== intent.target ? escapeHtml(friendlyName) : "Target"}</span><input data-intent-field="target" data-focus-key="intent-${index}-target" value="${escapeHtml(intent.target)}" list="entity-list" placeholder="light.office"></label>
+           ${this._renderEntityPicker(friendlyName && friendlyName !== intent.target ? friendlyName : "Target", intent.target, `intent-${index}-target`, 'data-intent-field="target"', "light.office", "target-field")}
            <button class="icon secondary" data-action="remove-intent" data-index="${index}" aria-label="Remove target">×</button>
         </div>
         <div class="rows compact">${intent.fields.map((field, fieldIndex) => this._renderIntentField(field, index, fieldIndex)).join("")}</div>
         <button class="secondary small" data-action="add-intent-field" data-index="${index}">Add Field</button>
-        <details class="advanced" data-focus-key="intent-${index}-application"><summary>Application options</summary>
+        <details class="advanced" data-focus-key="intent-${index}-application" ${applicationOpen ? "open" : ""}><summary>Application options</summary>
           <div class="form-grid">
             ${intentInputField("Assert transition", "transitionAssert", intent.transitionAssert, "2s", "Used when asserting an existing target", index)}
             ${intentInputField("Change transition", "transitionChange", intent.transitionChange, "5s", "Used for value changes", index)}
@@ -1679,7 +1966,6 @@ class IntentionalPanel extends HTMLElement {
     if (!this.shadowRoot) return;
     const viewKey = [this._workspace, this._screen, this._editorMode, this._selectedRuleId, this._selectedAlertId].join("|");
     const sameView = viewKey === this._renderedViewKey;
-    const viewState = sameView ? captureViewState(this.shadowRoot) : null;
     const preserveEditor = sameView && !replaceEditor && this._workspace === "intent" && this._screen === "edit" && Boolean(this.shadowRoot.querySelector("[data-editor-region]"));
     const version = this._health?.version ? `v${this._health.version}` : "";
     const generation = this._document?.generation ? this._document.generation.slice(0, 12) : "not loaded";
@@ -1695,11 +1981,15 @@ class IntentionalPanel extends HTMLElement {
           <div class="sr-status" aria-live="polite">${escapeHtml(this._workspace === "policy" ? this._policyStage : this._stage)}${this._busy || this._alertsBusy || this._policyBusy ? ", loading" : ""}</div>${this._workspace === "intent" && this._error ? `<div class="banner" role="alert">${escapeHtml(this._error)}</div>` : ""}
           ${this._workspace === "intent" && this._dirty && ["overview", "detail"].includes(this._screen) ? `<div class="draft-notice">Unsaved changes <button class="secondary" data-action="continue-draft">Continue editing</button></div>` : ""}
           </div>
-          ${this._workspace === "intent" && this._screen === "edit" ? `<datalist id="entity-list">${preserveEditor ? "" : this._entityOptions()}</datalist>` : ""}
           ${this._renderWorkspace(preserveEditor)}
           ${this._workspace === "intent" && this._screen === "overview" ? `<details class="about" data-key="about"><summary>Panel information</summary><p>${escapeHtml(version)} · generation ${escapeHtml(generation)}</p></details>` : ""}
        </main>
     `;
+    // A background world refresh often changes only counters that are not on this screen.
+    const readOnly = this._workspace === "intent" && ["overview", "detail"].includes(this._screen);
+    if (readOnly && sameView && this._lastReadOnlyHtml === html) return;
+    this._lastReadOnlyHtml = readOnly ? html : null;
+    const viewState = sameView ? captureViewState(this.shadowRoot) : null;
     if (preserveEditor) {
       const template = this.ownerDocument.createElement("template");
       template.innerHTML = html;
@@ -1731,6 +2021,7 @@ class IntentionalPanel extends HTMLElement {
   }
 
   _bindEvents(preserveEditor = false) {
+    this._bindEntityPicker(preserveEditor);
     const listen = (node, event, callback) => { if (node) node[`on${event}`] = callback; };
     listen(this.shadowRoot.querySelector('[data-rule-search]'), "input", event => { this._ruleSearch = event.target.value; this._render(); });
     listen(this.shadowRoot.querySelector('[data-rule-phase]'), "change", event => { this._rulePhaseFilter = event.target.value; this._render(); });
@@ -1771,7 +2062,16 @@ class IntentionalPanel extends HTMLElement {
     this.shadowRoot.querySelectorAll("[data-action]").forEach((button) => {
       if (!preserveEditor || !button.closest("[data-editor-region]")) listen(button, "click", () => this._handleAction(button));
     });
-    this.shadowRoot.querySelectorAll("[data-rule-id]:not([data-action])").forEach((button) => listen(button, "click", () => this._selectRule(button.dataset.ruleId)));
+    this.shadowRoot.querySelectorAll("[data-rule-id]:not([data-action])").forEach((button) => listen(button, "click", () => {
+      if (this._screen === "overview" && this._workspace === "intent") {
+        this._overviewReturn = {
+          id: button.dataset.ruleId,
+          view: captureViewState(this.shadowRoot),
+          expanded: new Map([...this.shadowRoot.querySelectorAll(".overview details[data-key]")].map(node => [node.dataset.key, node.open])),
+        };
+      }
+      this._selectRule(button.dataset.ruleId);
+    }));
     this.shadowRoot.querySelectorAll("[data-rollback]").forEach((button) => listen(button, "click", () => this._reviewRollback(button.dataset.rollback)));
     listen(this.shadowRoot.querySelector("[data-migration-select]"), "change", (event) => this._inspectMigration(event.target.value));
   }
@@ -1795,6 +2095,16 @@ class IntentionalPanel extends HTMLElement {
     if (target.dataset.intentField && intentIndex >= 0) form.intents[intentIndex][target.dataset.intentField] = target.value;
     const fieldIndex = nearestIndex(target, "fieldIndex");
     if (target.dataset.intentFieldRow && intentIndex >= 0 && fieldIndex >= 0) form.intents[intentIndex].fields[fieldIndex][target.dataset.intentFieldRow] = target.value;
+    const group = target.closest("[data-target-group]");
+    const groupValue = target.hasAttribute("data-target-group-value");
+    if (groupValue) {
+      const field = Number(group.dataset.groupField);
+      for (const index of group.dataset.targetGroup.split(",").map(Number)) {
+        form.intents[index].fields[field].value = target.value;
+        const member = group.querySelector(`[data-focus-key="intent-${index}-field-${field}-value"]`);
+        if (member) member.value = target.value;
+      }
+    }
     const effectIndex = nearestIndex(target, "effectIndex");
     if (target.dataset.effectField && effectIndex >= 0) form.effects[effectIndex][target.dataset.effectField] = target.value;
     const alertFields = { alertName: "name", alertSeverity: "severity", alertSummary: "summary", alertDescription: "description", alertMode: "mode", alertFor: "for", alertResolveAfter: "resolveAfter", alertStaleAfter: "staleAfter", alertLabels: "labels" };
@@ -1813,7 +2123,8 @@ class IntentionalPanel extends HTMLElement {
     this._markDirty();
     if (event.type === "change" && !target.dataset.editorShortcut && (
       ["conditionMode", "holdMode", "alertMode"].includes(target.dataset.field) || target.dataset.conditionField ||
-      target.dataset.holdField === "entity" || target.dataset.intentField === "target" || target.dataset.intentFieldRow
+      target.dataset.holdField === "entity" || target.dataset.intentField === "target" || target.dataset.intentFieldRow ||
+      groupValue || (group && target.dataset.intentField)
     )) this._render({ replaceEditor: true });
   }
 
@@ -1835,6 +2146,17 @@ class IntentionalPanel extends HTMLElement {
 
   _handleAction(button) {
     const action = button.dataset.action;
+    if (action === "toggle-target-group") {
+      const open = button.getAttribute("aria-expanded") === "true";
+      const members = button.closest("[data-target-group]").dataset.targetGroup.split(",").map(Number);
+      for (const index of members) {
+        const intent = this._selectedRuleForm.intents[index];
+        if (open) this._openTargetIntents.delete(intent);
+        else this._openTargetIntents.add(intent);
+      }
+      this._render({ replaceEditor: true });
+      return;
+    }
     if (action === "switch-workspace") {
       this._workspace = button.dataset.workspace;
       clearTimeout(this._worldRefreshTimer);
@@ -1898,7 +2220,25 @@ class IntentionalPanel extends HTMLElement {
       this._render();
     }
     if (action === "continue-draft") { this._screen = "edit"; this._render(); }
-    if (action === "back") { this._screen = "overview"; this._render(); }
+    if (action === "back") {
+      this._screen = "overview";
+      this._render();
+      const saved = this._overviewReturn;
+      this._overviewReturn = null;
+      if (saved) {
+        for (const node of this.shadowRoot.querySelectorAll(".overview details[data-key]")) {
+          if (saved.expanded.has(node.dataset.key)) node.open = saved.expanded.get(node.dataset.key);
+        }
+        const previous = this.shadowRoot.querySelector(`button.rule[data-rule-id="${selectorEscape(saved.id)}"]`);
+        if (previous) {
+          const section = previous.closest("details");
+          if (section) section.open = true;
+          restoreViewState(this.shadowRoot, saved.view);
+          previous.focus({preventScroll: true});
+          previous.scrollIntoView({block: "nearest"});
+        }
+      }
+    }
     if (action === "edit-rule") { this._screen = "edit"; this._render(); this._queueValidate(); }
     if (action === "add-condition") this._mutateForm((form) => form.conditions.push({ entity: "", operator: "is", value: "on" }));
     if (action === "remove-condition") this._mutateForm((form) => form.conditions.splice(Number(button.dataset.index), 1));
@@ -1990,7 +2330,10 @@ function parseRuleForm(block, apiRule) {
     for (const intent of form.intents) for (const field of intent.fields) {
       const authored = definition.intent?.[intent.target]?.[field.name];
       const value = authored && typeof authored === "object" ? authored[field.operator] : authored;
-      if (typeof value === "boolean") { field.valueType = "boolean"; field.value = field.name === "state" ? readableScalar(value) : String(value); }
+      if (["boolean", "string", "number"].includes(typeof value)) {
+        field.valueType = typeof value;
+        field.value = typeof value === "boolean" && field.name === "state" ? readableScalar(value) : String(value);
+      }
     }
   }
   return form;
@@ -2159,7 +2502,8 @@ function writeCondition(lines, condition, indent) {
   const pad = " ".repeat(indent);
   const entity = condition.entity.trim();
   const op = condition.operator || "is";
-  const value = yamlScalar(condition.value);
+  const value = /^(input_select|select)\./.test(entity) && op === "is"
+    ? JSON.stringify(condition.value) : yamlScalar(condition.value);
   if (op === "is") lines.push(`${pad}${entity}: ${value}`);
   else lines.push(`${pad}${entity}:`, `${pad}  ${op}: ${value}`);
 }
@@ -2184,8 +2528,9 @@ function writeIntents(lines, intents) {
     for (const field of intent.fields.filter((item) => item.name.trim())) {
       const op = field.operator || "value";
       const value = field.valueType === "boolean" && /^(true|false|on|off)$/.test(field.value) ? ["true", "on"].includes(field.value) : field.value;
-      if (op === "value") lines.push(`      ${field.name.trim()}: ${yamlScalar(value)}`);
-      else lines.push(`      ${field.name.trim()}:`, `        ${op}: ${yamlScalar(value)}`);
+      const scalar = field.valueType === "string" ? JSON.stringify(value) : yamlScalar(value);
+      if (op === "value") lines.push(`      ${field.name.trim()}: ${scalar}`);
+      else lines.push(`      ${field.name.trim()}:`, `        ${op}: ${scalar}`);
     }
     if (intent.ttl.trim()) lines.push(`      ttl: ${yamlScalar(intent.ttl.trim())}`);
     if (intent.manualOverrideTtl.trim()) lines.push(`      manual_override_ttl: ${yamlScalar(intent.manualOverrideTtl.trim())}`);
@@ -2270,17 +2615,35 @@ function parseIntentSection(lines, apiRule) {
     if (target) { current = { target: target[1], fields: [], transitionAssert: "", transitionChange: "", transitionWithdraw: "", ttl: "", manualOverrideTtl: "", linger: "", easing: "linear" }; intents.push(current); continue; }
     if (!current) continue;
     const scalar = lines[index].match(/^\s{6}([\w_]+):\s*(.+?)\s*$/);
-    if (scalar && !["ttl", "manual_override_ttl", "linger", "easing"].includes(scalar[1])) current.fields.push({ name: scalar[1], operator: "value", value: stripQuotes(scalar[2]) });
+    if (scalar && !["ttl", "manual_override_ttl", "linger", "easing"].includes(scalar[1])) current.fields.push(parseIntentField(scalar[1], "value", scalar[2]));
     if (scalar && ["ttl", "easing"].includes(scalar[1])) current[scalar[1]] = stripQuotes(scalar[2]);
     if (scalar && scalar[1] === "manual_override_ttl") current.manualOverrideTtl = stripQuotes(scalar[2]);
     const object = lines[index].match(/^\s{6}([\w_]+):\s*$/);
     const op = lines[index + 1]?.match(/^\s{8}(value|min|max|offset|multiply):\s*(.+?)\s*$/);
-    if (object && op) { current.fields.push({ name: object[1], operator: op[1], value: stripQuotes(op[2]) }); index += 1; }
+    if (object && op) { current.fields.push(parseIntentField(object[1], op[1], op[2])); index += 1; }
     const trans = lines[index].match(/^\s{10}(assert|change|withdraw):\s*(.+?)\s*$/);
     if (trans) current[`transition${capitalize(trans[1])}`] = stripQuotes(trans[2]);
   }
   if (!intents.length && apiRule?.target) intents.push({ target: apiRule.target, fields: objectToFields(apiRule.set || {}), transitionAssert: "", transitionChange: "", transitionWithdraw: "", ttl: "", manualOverrideTtl: "", linger: "", easing: "linear" });
   return intents;
+}
+
+function parseIntentField(name, operator, raw) {
+  const field = { name, operator, value: stripQuotes(raw) };
+  if (raw.startsWith('"') && raw.endsWith('"')) {
+    field.valueType = "string";
+    try { field.value = JSON.parse(raw); } catch { /* YAML supports additional escape sequences. */ }
+  } else if (raw.startsWith("'") && raw.endsWith("'")) {
+    field.valueType = "string";
+    field.value = field.value.replaceAll("''", "'");
+  } else if (/^(?:true|false|yes|no|on|off)$/i.test(raw)) {
+    field.valueType = "boolean";
+    const value = /^(?:true|yes|on)$/i.test(raw);
+    field.value = name === "state" ? readableScalar(value) : String(value);
+  } else if (name === "option" && /^[A-Za-z_][\w -]*$/.test(raw) && !/^null$/i.test(raw)) {
+    field.valueType = "string";
+  }
+  return field;
 }
 
 function parseEffects(_block, apiRule) {
@@ -2837,6 +3200,12 @@ function targetExplanation(projection) {
   return "Alignment is not confirmed: no complete comparable state is available. Unknown does not mean aligned.";
 }
 
+function prepareLedgerRule(rule) {
+  const form = parseRuleForm(rule.block || "", rule);
+  const presentation = rulePresentation(rule.definition);
+  return { ...rule, form, presentation };
+}
+
 function buildRuleViewModels(rules, world, states) {
   const statuses = new Map((world.authored_rules || []).map((item) => [item.rule_id || item.id, item]));
   const records = world.desired_records || [];
@@ -2844,9 +3213,8 @@ function buildRuleViewModels(rules, world, states) {
   const recordsByTarget = new Map(records.map((item) => [item.target, item]));
   const projectionsByTarget = new Map(projections.map((item) => [item.target, item]));
   return rules.map((rule) => {
-    const form = parseRuleForm(extractRuleBlock(rule.block || "", rule.id) || rule.block || "", rule);
-    const presentation = rulePresentation(rule.definition);
-    rule = {...rule, presentation};
+    if (!rule.form || !rule.presentation) rule = prepareLedgerRule(rule);
+    const { form, presentation } = rule;
     const status = statuses.get(rule.id) || {};
     const targetIds = [...new Set([...(status.targets || []), ...presentation.intents.map(item => item.target), ...form.intents.map((item) => item.target).filter(Boolean)])];
     const targets = targetIds.map((id) => {
@@ -3156,14 +3524,18 @@ const styles = `
   .detail-values { margin: 10px 0 0; } .detail-values div { display: flex; justify-content: space-between; gap: 12px; padding: 5px 0; } .detail-values dt { color: var(--secondary-text-color); } .detail-values dd { margin: 0; text-align: right; }
   .audit-list { margin: 10px 0 0; padding-left: 22px; } .audit-list li { padding: 5px 0; } .audit-list span { display: block; color: var(--secondary-text-color); font-size: 12px; }
   .simulation-results > section { padding: 12px 0; border-top: 1px solid var(--divider-color); }
-  .ledger { display: grid; gap: 12px; }
+  .ledger { display: grid; gap: 8px; }
   .ledger-section { background: var(--card-background-color); padding-inline: 16px; border: 1px solid var(--divider-color); border-radius: 12px; min-width: 0; }
-  .ledger-section .rule { width: 100%; padding: 14px 6px; background: transparent; border-radius: 0; }
+  .ledger-section .rule { width: 100%; padding: 10px 0; gap: 2px; background: transparent; border-radius: 0; }
   .ledger-section .rule + .rule, .ledger-section summary + .rule { border-top: 1px solid var(--divider-color); }
   .ledger-section .rule:hover, .ledger-section .rule.selected { background: var(--secondary-background-color); }
   .ledger-section summary { color: var(--primary-text-color); }
   .ledger-section summary span { margin-left: 10px; font-size: .9rem; color: var(--secondary-text-color); }
-  .rule-reason { font-size: 1rem; }
+  .rule-reason { font-size: .95rem; }
+  @media (min-width: 760px) {
+    .ledger-section .rule { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 12px; align-items: baseline; padding-block: 14px; }
+    .ledger-section .rule-reason { text-align: end; }
+  }
   .rule-filters { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 10px; }
   .rule-filters label { flex: 1; min-width: min(182px, 100%); font-size: .875rem; color: var(--secondary-text-color); }
   .rule-filters input, .rule-filters select { display: block; font-size: 1rem; margin-top: 4px; }
@@ -3173,6 +3545,21 @@ const styles = `
   .create { margin-top: 16px; }
   .evidence-list { list-style: none; padding: 0; } .evidence-list li { padding: 10px 0; } .evidence-list span { display: block; color: var(--secondary-text-color); margin-top: 4px; }
   [data-edit-section] { scroll-margin-top: 16px; } .detail-values dd { overflow-wrap: anywhere; }
+  .entity-picker { position: relative; display: flex; flex-direction: column; min-width: 0; gap: 5px; }
+  .entity-picker-label { font-size: .9rem; color: var(--secondary-text-color); font-weight: 600; }
+  .entity-picker-entry { display: flex; align-items: stretch; gap: 4px; }
+  .entity-picker-entry input { min-width: 0; }
+  .entity-picker-trigger { display: grid; place-items: center; flex: 0 0 44px; padding: 0; }
+  .entity-picker-popup { position: absolute; inset-block-start: calc(100% + 4px); inset-inline-start: 0; z-index: 4;
+    width: max(100%, 16rem); max-width: calc(100vw - 64px); padding: 8px; border: 1px solid var(--divider-color);
+    border-radius: 12px; background: var(--card-background-color); box-shadow: 0 8px 20px #0003; }
+  .entity-picker-popup.above { inset-block-start: auto; inset-block-end: calc(100% + 4px); }
+  .entity-picker-popup [role="listbox"] { max-height: min(230px, 30vh, var(--entity-list-height, 230px)); overflow: auto;
+    overscroll-behavior: contain; margin-top: 4px; }
+  .entity-picker-popup [role="option"] { display: flex; flex-direction: column; justify-content: center; min-height: 44px;
+    padding: 5px 8px; border-radius: 6px; cursor: pointer; }
+  .entity-picker-popup [role="option"]:hover, .entity-picker-popup [aria-selected="true"] { background: var(--secondary-background-color); }
+  .entity-picker-status { padding: 4px 8px 0; color: var(--secondary-text-color); font-size: .85rem; }
   .draft-notice { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; max-width: 680px; margin: 0 auto 12px; }
   .rule-detail, .draft, .review { margin: 3vh auto; max-width: 680px; }
   .rule-detail, .review, [data-editor-region] > .card { padding: 18px 30px 28px; }
@@ -3220,6 +3607,16 @@ const styles = `
   .field span, .row span, .target-field span { font-size: .9rem; }
   .editor-control > span { color: var(--primary-text-color); font-size: 1rem; }
   .narrow .row, .narrow .form-grid { grid-template-columns: minmax(0, 1fr); }
+  .target-settings { gap: 8px; }
+  .target-settings > .section-title { flex-direction: row; align-items: center; }
+  .target-group-row { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.15fr); gap: 8px; align-items: center; }
+  .target-group-toggle { display: flex; align-items: center; gap: 10px; text-align: start; padding-inline: 12px; }
+  .target-group-toggle::before { content: ""; flex: none; width: 7px; height: 7px; border-right: 2px solid; border-top: 2px solid; transform: rotate(45deg); }
+  .target-group-toggle[aria-expanded="true"]::before { transform: rotate(135deg); }
+  .target-group-option { display: flex; align-items: center; gap: 8px; }
+  .target-group-option > span { flex: none; color: var(--secondary-text-color); font-size: .875rem; }
+  .target-group-option > input { min-width: 0; }
+  .target-group-members { padding: 8px 0 0 12px; }
   @media (max-width: 700px) {
     main { padding: 10px; }
     .two-pane, .form-grid, .row, .detail-grid { grid-template-columns: minmax(0, 1fr); }

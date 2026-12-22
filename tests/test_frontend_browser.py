@@ -140,6 +140,7 @@ def test_realistic_rule_shapes_have_truthful_details_and_safe_editor_modes(page)
       panel.hass = hass;
     }""", {"contents": contents, "descriptors": descriptors})
     page.wait_for_function("panel._busy === false")
+    page.locator('details[data-key="waiting"] > summary').click()
     page.locator("button[data-rule-id='bedroom-off-at-23']").click()
     assert page.get_by_text('time_of_day == "23:00" and light.bedroom.state == "on"', exact=True).is_visible()
     page.get_by_text("Technical details", exact=True).click()
@@ -199,3 +200,68 @@ def test_normal_groups_keep_user_choice_and_search_reveals_matches(page):
     assert not group.evaluate("node => node.open")
     page.get_by_placeholder("Name, room or target").fill("desk")
     assert page.locator("[data-rule-id='occupied']").is_visible()
+
+
+def test_published_rules_reuse_parsed_forms_and_refresh_live_state(page):
+    page.evaluate("panel.hass = hass")
+    page.wait_for_function("!panel._busy")
+    page.evaluate("""async () => {
+      window.parsed = panel._ledgerRules()[0].form;
+      world.targets[0].actual.state = 'on';
+      world.targets[0].actual.attributes = {brightness:153};
+      world.targets[0].plan_match = 'match';
+      await panel._refreshWorld();
+    }""")
+    assert page.evaluate("panel._ledgerRules()[0].form === parsed")
+    assert "60%" in page.locator("button.rule").inner_text()
+    assert "Off" not in page.locator("button.rule").inner_text()
+    page.evaluate("""async () => {
+      panel._selectRule('occupied', {screen:'edit'});
+      panel._selectedRuleForm.conditions[0].value = 'off';
+      await panel._refreshWorld();
+    }""")
+    assert page.evaluate("panel._ledgerRules()[0].form.conditions[0].value") == "on"
+    page.evaluate("panel._load()")
+    assert page.evaluate("panel._ledgerRules()[0].form !== parsed")
+
+
+def test_waiting_rules_start_collapsed_and_back_restores_list_position(page):
+    page.set_viewport_size({"width": 390, "height": 790})
+    page.evaluate("""() => {
+      const defs = Array.from({length: 24}, (_, i) => ({
+        id: 'security-camera-' + i, reason: 'Observe camera ' + i + ' when the house is empty for an extended period',
+        while: {'input_select.mode': 'Away'}, intent: {'switch.record': {state: 'on'}}
+      }));
+      hass.states['input_select.mode'] = {state:'Home', attributes:{friendly_name:'Mode', options:['Home','Away','Night']}};
+      const prev = api;
+      window.api = async (method, path, data) => path === 'rules/document'
+        ? {generation:'many', contents: defs.map(d => rules.replace('occupied', d.id)
+           .replace('binary_sensor.motion: on','input_select.mode: Away').replace('Keep the room comfortable',d.reason)
+           .replace('light.desk','switch.record').replace('      brightness_pct: 60','')).join(''),
+           authored_rules:defs.map(d => ({id:d.id,definition:d}))} : prev(method,path,data);
+      world.authored_rules = defs.map(d=>({rule_id:d.id,active:false}));
+      world.targets = [];
+      panel.hass = hass;
+    }""")
+    page.wait_for_function("!panel._busy")
+    waiting = page.locator('details[data-key="waiting"]')
+    assert not waiting.evaluate("node => node.open")
+    waiting.locator("summary").click()
+    labels = page.locator(".rule-title").all_text_contents()
+    assert len(set(labels)) == 24
+    assert max(map(len, labels)) < 45
+    last = page.locator('button[data-rule-id="security-camera-23"]')
+    last.scroll_into_view_if_needed()
+    before = page.locator("#ha-scroll").evaluate("n => n.scrollTop")
+    assert before > 0
+    last.click()
+    page.get_by_role("button", name="All rules").click()
+    assert last.evaluate("n => n === n.getRootNode().activeElement")
+    assert waiting.evaluate("node => node.open")
+    assert page.locator("#ha-scroll").evaluate("n => n.scrollTop") == before
+    last.click()
+    page.get_by_role("button", name="Edit rule", exact=True).click()
+    mode = page.locator('[data-editor-shortcut="when"]')
+    assert mode.input_value() == "Away"
+    mode.select_option("Night")
+    assert page.evaluate("panel._selectedRuleForm.conditions[0].value") == "Night"

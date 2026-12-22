@@ -5,6 +5,19 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.17.0] - 2026-12-22
+
+### Changed
+
+- The Rules tab shows shorter labels, collapses waiting and disabled rules, and restores the list position when you return from a rule. Search includes the original descriptions.
+- Switches and selectors with matching settings share controls. Expand a group to edit individual exceptions. A single select condition can now use its Home Assistant options.
+- Rule refreshes reuse parsed definitions and skip unchanged views. Individual target editors load when opened.
+
+### Fixed
+
+- Entity search now covers all current Home Assistant states, including entries past the previous 800-entity cutoff. Search by name, ID, area or type and see current values.
+- The guided editor preserves quoted option values and keeps separately edited groups independent through the draft.
+
 ## [0.16.0] - 2026-12-22
 
 ### Changed

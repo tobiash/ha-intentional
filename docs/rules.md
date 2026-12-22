@@ -14,13 +14,25 @@ names, and nested fields instead of silently changing a reference's meaning.
 
 ## Diagnostics
 
-The **Rules** tab puts exceptions first. Search by rule, room or device and use
-**Filters** to narrow the results. A rule shows the reported device state and
+The **Rules** tab puts exceptions first. Waiting and disabled groups start
+collapsed. Search by the short title, original description, rule ID or device
+to reveal matches. Short titles are display labels derived from the friendly
+device name, description or rule ID. They leave the stored rule unchanged.
+Use **Filters** to narrow the results. A rule shows the reported device state and
 the expected result. For groups, expand the matching devices to see the full
 list. **Technical details** includes the original request, resolved values,
 field providers, recent decisions and source YAML.
 
 Choose **Edit rule** to adjust supported conditions and device settings.
+Use the search button beside an entity ID to find it by name, ID, area or
+type. The picker searches all current Home Assistant states and shows up to
+24 matches at a time. You can also enter an ID directly.
+
+In multi-target rules, switches and selectors with the same settings share a
+control. Expand the group to see the individual entities or edit one as an
+exception. Groups stay separate while editing even if their values become
+identical. Reopening a saved rule groups the current settings again.
+
 **Advanced** holds timing, metadata and additional controls. Complex rules
 open in YAML so guided edits cannot drop unsupported fields.
 **Simulation and history** includes the rollback workflow.
