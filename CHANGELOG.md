@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.16.0] - 2026-12-22
+
+### Changed
+
+- The Rules tab shows exceptions first. Search reveals matching rules in collapsed groups. Rule details show device state, expected values, competing rules and manual control, with technical details available on demand.
+- Simple light rules now have a compact editor with a keyboard-accessible brightness slider. Advanced settings, YAML, simulation and history remain available.
+- Review changes runs validation and previews the effects before Apply changes. The review includes a source comparison and preserves the generation check on save.
+
+### Fixed
+
+- A draft under validation no longer replaces published rules in the overview. Returning to the overview with unsaved changes offers a way to resume editing.
+
 ## [0.15.2] - 2026-12-22
 
 Includes the runtime and editor fixes from the 0.15.1 tag. The integration test

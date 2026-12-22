@@ -187,7 +187,7 @@ Generated values are held until the next interval, persisted across restarts, an
 
 Intentional exposes entities for common control tasks:
 
-- `Intentional` sidebar panel edits the storage-backed rule document with validation, dry-run preview, save, and rollback history.
+- The **Intentional** sidebar shows device status and rules that need attention. Open a rule to see why it applies or to edit it. **Review changes** validates the draft and previews its effects. **Apply changes** saves it. See [panel controls](docs/rules.md#diagnostics).
 - **Intentional Automation** dashboard card provides a compact room launcher, browser-local status dialog, scoped explanations and settings. Configure it in the Lovelace card picker; see [dashboard card and contract](docs/dashboard-presentation.md).
 - `switch.intentional_automation_enabled` globally enables or disables rule evaluation and automation effects.
 - `switch.intentional_rule_<rule_id>` toggles an authored rule and persists `enabled: true/false` in HA storage.

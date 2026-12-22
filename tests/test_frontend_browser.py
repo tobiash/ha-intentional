@@ -42,7 +42,7 @@ def page():
             if (path === 'validate') return {valid: true, normalized: []};
             return {status: 'ok', version: 'local'};
           };
-          window.hass = {states: {'binary_sensor.motion': {state: 'on', attributes: {friendly_name: 'Room motion'}}}, callApi: (_method, path, data) => api(_method, path.replace('intentional/', ''), data)};
+          window.hass = {states: {'light.desk': {state:'off', attributes: {friendly_name:'Desk lamp'}}, 'binary_sensor.motion': {state: 'on', attributes: {friendly_name: 'Room motion', device_class:'motion'}}}, callApi: (_method, path, data) => api(_method, path.replace('intentional/', ''), data)};
         }""")
         yield page
         browser.close()
@@ -60,7 +60,9 @@ def test_delayed_data_shows_loading_and_never_false_alignment(page):
     page.get_by_role("heading", name="1 rule needs attention").wait_for()
     assert page.evaluate("panel._busy") is False
     page.locator("button[data-rule-id='occupied']").click()
-    page.get_by_role("heading", name="Targets: requested, resolved and actual").wait_for()
+    page.get_by_role("heading", name="Desk lamp").wait_for()
+    assert page.get_by_text("Off · expected 60%", exact=True).is_visible()
+    assert page.get_by_text("This rule requests", exact=True).is_hidden()
     assert page.get_by_text("Room motion", exact=True).is_visible()
 
 
@@ -74,6 +76,7 @@ def test_editor_node_focus_selection_and_outer_scroll_survive_updates(page, mode
         panel._selectedRuleContents += '\\n' + '# A long comment\\n'.repeat(100);
         panel._showYamlRule();
       }
+      if (mode === 'visual') panel.shadowRoot.querySelector('[data-editor-disclosure="rule-options"]').open = true;
       window.editor = panel.shadowRoot.querySelector(mode === 'yaml' ? '.yaml-editor' : '[data-field="notes"]');
       editor.focus();
       editor.value = mode === 'yaml' ? editor.value : 'Unsaved note';
@@ -104,6 +107,7 @@ def test_change_guidance_opens_correct_editor_section_on_mobile(page):
     page.evaluate("panel.hass = hass")
     page.wait_for_function("panel._busy === false")
     page.locator("button[data-rule-id='occupied']").click()
+    page.get_by_text("Technical details", exact=True).click()
     page.get_by_role("button", name="Change how long it stays active").click()
     assert page.evaluate("panel.shadowRoot.activeElement.dataset.field") == "holdMode"
     page.locator("select[data-field='holdMode']").select_option("after")
@@ -138,10 +142,60 @@ def test_realistic_rule_shapes_have_truthful_details_and_safe_editor_modes(page)
     page.wait_for_function("panel._busy === false")
     page.locator("button[data-rule-id='bedroom-off-at-23']").click()
     assert page.get_by_text('time_of_day == "23:00" and light.bedroom.state == "on"', exact=True).is_visible()
-    assert page.get_by_text("state = off", exact=True).is_visible()
+    page.get_by_text("Technical details", exact=True).click()
+    assert page.get_by_text("state = off", exact=True).first.is_visible()
     assert page.get_by_role("button", name="Edit YAML", exact=True).is_visible()
     page.evaluate("panel._selectRule('office-soft-light')")
-    page.get_by_role("button", name="Edit guided", exact=True).click()
+    page.get_by_role("button", name="Edit rule", exact=True).click()
     assert page.locator("input[data-field='reason']").input_value().endswith("for comfortable evenings")
     assert page.locator("input[data-field='labels']").input_value() == "office, lighting"
     assert page.evaluate("panel._dirty") is False
+
+
+def test_compact_editor_reviews_before_applying_and_keeps_source_in_sync(page):
+    page.set_viewport_size({"width": 390, "height": 790})
+    page.evaluate("""() => {
+      const prev = api;
+      window.writes = [];
+      window.api = async (method, path, data) => {
+        if (path === 'preview') return {valid:true, preview:[{target:'light.desk',
+          changes:[{field:'brightness_pct',from:60,to:61,changed:true}]}]};
+        if (method === 'PUT') {
+          writes.push(data);
+          return {generation:'g2',contents:data.contents};
+        }
+        return prev(method, path, data);
+      };
+      panel.hass = hass;
+    }""")
+    page.get_by_role("button", name="Desk lamp", exact=False).click()
+    page.get_by_role("button", name="Edit rule", exact=True).click()
+    review = page.get_by_role("button", name="Review changes")
+    assert review.is_disabled()
+    assert review.bounding_box()["y"] + review.bounding_box()["height"] < 790
+    slider = page.get_by_role("slider", name="Set brightness")
+    slider.press("ArrowRight")
+    assert slider.get_attribute("aria-valuetext") == "61 percent"
+    page.get_by_text("View YAML", exact=True).click()
+    assert "brightness_pct: 61" in page.locator("[data-rule-source]").inner_text()
+    review.click()
+    page.get_by_role("button", name="Back to editing").click()
+    assert slider.input_value() == "61"
+    assert page.evaluate("writes") == []
+    review.click()
+    assert page.get_by_text("60% → 61%", exact=True).is_visible()
+    page.get_by_role("button", name="Apply changes").click()
+    page.get_by_role("heading", name="Desk lamp").wait_for()
+    [write] = page.evaluate("writes")
+    assert write["expected_generation"] == "g1"
+    assert yaml.safe_load(write["contents"])[0]["intent"]["light.desk"]["brightness_pct"] == 61
+
+
+def test_normal_groups_keep_user_choice_and_search_reveals_matches(page):
+    page.evaluate("world.targets[0].plan_match = 'match'; panel.hass = hass")
+    group = page.locator('details[data-key="active"]')
+    group.locator("summary").click()
+    page.evaluate("panel._refreshWorld()")
+    assert not group.evaluate("node => node.open")
+    page.get_by_placeholder("Name, room or target").fill("desk")
+    assert page.locator("[data-rule-id='occupied']").is_visible()

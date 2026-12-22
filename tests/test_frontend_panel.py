@@ -251,9 +251,16 @@ def test_resuming_manual_override_is_target_scoped_and_refreshes_live_state() ->
 def test_alert_frontend_workspaces_use_existing_api_contracts() -> None:
     source = PANEL_PATH.read_text()
 
-    assert '>Intent</button>' in source
-    assert '>Alert</button>' in source
-    assert '>Alerting Policy</button>' in source
+    nav = _run_panel_js("""(() => {
+      const panel = new IntentionalPanel();
+      panel.shadowRoot = {innerHTML: ""};
+      panel._bindEvents = () => {};
+      panel._render();
+      return panel.shadowRoot.innerHTML;
+    })()""")
+    for key, label in (("intent", "Rules"), ("alert", "Alerts"), ("policy", "Alert policy")):
+        assert f'data-workspace="{key}"' in nav
+        assert f'>{label}</button>' in nav
     assert 'this._api("GET", "alerts?scope=current")' in source
     assert 'this._api("GET", "alerting/policy")' in source
     assert 'this._api("POST", "alerting/simulate"' in source
@@ -461,9 +468,9 @@ def test_frontend_panel_has_visual_rule_editor() -> None:
 
     assert '_editorMode = "visual"' in source
     assert 'Visual rule editor' in source
-    assert 'Rule editor' in source
-    assert 'while → intent' in source
-    assert 'Build a durable' in source
+    assert 'data-editor-shortcut="when"' in source
+    assert 'data-editor-shortcut="brightness"' in source
+    assert 'data-editor-disclosure="rule-options"' in source
     assert 'Add Condition' in source
     assert 'Add Target' in source
     assert 'Add Effect' in source
@@ -495,7 +502,8 @@ def test_frontend_panel_has_no_install_validation_loop() -> None:
     assert '_queueValidate()' in source
     assert '_validateLocally()' in source
     assert 'Fix the highlighted fields before saving.' in source
-    assert 'Dry-run evaluates desired targets without applying services.' in source
+    assert 'Review changes' in source
+    assert 'Apply changes' in source
     assert 'Use simulation for after/hold timing before installing on the live instance.' in source
     assert 'this._api("POST", "validate"' in source
     assert 'this._api("POST", "dry-run"' in source
@@ -1180,7 +1188,7 @@ def test_mobile_edit_back_preserves_dirty_draft_after_confirmation() -> None:
     })()''')
     assert result["screen"] == "detail"
     assert result["dirty"] is True
-    assert "Draft preserved" in result["html"]
+    assert 'data-destination="detail"' in result["html"]
 
 
 def test_rollback_review_fetches_snapshot_before_separate_apply() -> None:
@@ -1215,3 +1223,30 @@ def test_integration_registers_frontend_panel_asset() -> None:
     assert "panel_custom.async_register_panel" in source
     assert 'webcomponent_name="intentional-panel"' in source
     assert 'module_url=f"{FRONTEND_URL_PATH}/intentional-panel.js?v={__version__}"' in source
+
+
+def test_group_summary_separates_unavailable_devices_from_matching_devices() -> None:
+    result = _run_panel_js("""(() => {
+      const panel = new IntentionalPanel();
+      const targets = Array.from({length: 17}, (_, i) => ({
+        id: 'camera.' + i, actual: {state: i ? 'recording' : 'unavailable'},
+        projection: {plan_match: 'match', desired: {state: 'recording'}}
+      }));
+      const summary = panel._ruleSummary({active: true, statusKnown: true, targets});
+      return {summary, unavailable: panel._targetStatus(targets[0])};
+    })()""")
+    assert result["summary"] == "16 of 17 match · 1 unavailable"
+    assert "Unavailable" in result["unavailable"]
+
+
+def test_rejected_preview_keeps_draft_out_of_apply_step() -> None:
+    result = _run_panel_js("""(async () => {
+      const panel = new IntentionalPanel();
+      panel._screen = "edit";
+      panel._render = () => {};
+      panel._validate = async () => true;
+      panel._api = async () => ({valid: false, errors: ["Invalid target"]});
+      await panel._review();
+      return [panel._screen, panel._stage, panel._error, panel._busy];
+    })()""")
+    assert result == ["edit", "Draft", "Invalid target", False]

@@ -157,7 +157,7 @@ class IntentionalPanel extends HTMLElement {
         this._world = world;
         this._worldError = "";
         this._worldUpdatedAt = Date.now();
-        this._rules = this._ruleSummaries(this._contents, world.authored_rules || []);
+        this._rules = this._ruleSummaries(this._document?.contents ?? this._contents, world.authored_rules || []);
       } catch (err) {
         if (request === this._loadRequest) this._worldError = err.message || String(err);
       } finally {
@@ -514,7 +514,8 @@ class IntentionalPanel extends HTMLElement {
       this._validation = validation;
       this._validatedContents = contents;
       this._validatedAuthoring = validation.authored_rules || [];
-      this._rules = this._ruleSummaries(contents, validation.normalized || []);
+      // Draft validation must not replace the live ledger with unpublished rules.
+      this._validatedRules = this._ruleSummaries(contents, validation.normalized || []);
       this._error = quiet ? this._error : "";
       const fingerprint = candidateFingerprint(contents);
       this._stage = validation.valid && this._stage === "Reviewed" && this._reviewedFingerprint === fingerprint ? "Reviewed" : validation.valid ? "Checked" : "Draft";
@@ -535,7 +536,11 @@ class IntentionalPanel extends HTMLElement {
   }
 
   async _review() {
-    if (!(await this._validate())) return;
+    if (this._busy) return;
+    if (!(await this._validate())) {
+      this.shadowRoot?.querySelector?.('[data-live-region="validation"] [role="alert"]')?.scrollIntoView({block: "center"});
+      return;
+    }
     const request = ++this._previewRequest;
     const candidate = this._candidateContents();
     const fingerprint = candidateFingerprint(candidate);
@@ -545,15 +550,20 @@ class IntentionalPanel extends HTMLElement {
     try {
       const preview = await this._api("POST", "preview", { contents: candidate, horizons_ms: [0, 60000] });
       if (request !== this._previewRequest || candidateFingerprint(this._candidateContents()) !== fingerprint) return;
+      if (preview.valid === false || preview.errors?.length) {
+        this._error = preview.errors?.map(formatValue).join(" · ") || "Preview failed. Check the draft and try again.";
+        return;
+      }
       this._preview = preview;
+      if (this._screen === "edit") this._screen = "review";
       this._reviewedFingerprint = fingerprint;
       this._stage = "Reviewed";
       this._error = "";
     } catch (err) {
-      this._error = err.message || String(err);
+      if (request === this._previewRequest) this._error = err.message || String(err);
     } finally {
-      if (request === this._previewRequest) this._busy = false;
-      if (request === this._previewRequest) this._render();
+      this._busy = false;
+      this._render();
     }
   }
 
@@ -592,6 +602,7 @@ class IntentionalPanel extends HTMLElement {
     const candidate = this._candidateContents();
     const fingerprint = candidateFingerprint(candidate);
     const expectedGeneration = this._document?.generation;
+    if (this._busy) return;
     if (this._stage !== "Reviewed" || this._reviewedFingerprint !== fingerprint) {
       this._error = "Review the current changes before publishing.";
       this._render();
@@ -616,7 +627,9 @@ class IntentionalPanel extends HTMLElement {
       this._historyLoaded = false;
       await this._refreshWorld({ fresh: true });
       if (!editedDuringSave) {
-        if (this._selectedRuleId) this._selectRule(this._selectedRuleForm?.id || this._selectedRuleId, { render: false, keepDirty: false, screen: "detail" });
+        this._screen = "overview";
+        const id = this._editorMode === "visual" ? this._selectedRuleForm?.id : this._selectedRuleId;
+        if (id && extractRuleBlock(this._contents, id)) this._selectRule(id, { render: false, screen: "detail" });
       }
     } catch (err) {
       this._error = err.message || String(err);
@@ -697,6 +710,7 @@ class IntentionalPanel extends HTMLElement {
     const proposal = this._migration.proposal;
     if (!proposal?.supported || !proposal?.merged_validation?.valid) return;
     if (this._dirty && !confirm("Replace the current unsaved draft with this migration proposal?")) return;
+    this._screen = "edit";
     this._contents = proposal.merged_candidate;
     this._editorMode = "document";
     this._selectedRuleId = "";
@@ -734,6 +748,7 @@ class IntentionalPanel extends HTMLElement {
 
   _newRule() {
     if (this._dirty && !confirm("Discard unsaved editor changes?")) return;
+    if (this._editorMode === "document" && this._document) this._contents = this._document.contents;
     const nextNumber = this._uniqueRules().length + 1;
     this._selectedRuleId = "__new__";
     this._screen = "edit";
@@ -757,6 +772,7 @@ class IntentionalPanel extends HTMLElement {
     clearTimeout(this._validateTimer);
     this._validationRequest += 1;
     this._previewRequest += 1;
+    if (this._editorMode === "document" && this._document) this._contents = this._document.contents;
     const block = extractRuleBlock(this._contents, ruleId);
     const apiRule = this._rules.find((rule) => rule.id === ruleId) || null;
     this._selectedRuleId = ruleId;
@@ -775,6 +791,7 @@ class IntentionalPanel extends HTMLElement {
 
   _showDocument() {
     if (this._dirty && !confirm("Discard unsaved editor changes?")) return;
+    this._contents = this._document?.contents ?? this._contents;
     this._editorMode = "document";
     this._screen = "edit";
     this._selectedRuleId = "";
@@ -794,7 +811,8 @@ class IntentionalPanel extends HTMLElement {
   }
 
   _showVisualRule() {
-    const rule = this._rules.find(rule => rule.id === this._selectedRuleId && rule.block === this._selectedRuleContents);
+    const rules = this._validatedContents === this._candidateContents() ? this._validatedRules : this._rules;
+    const rule = rules?.find(rule => rule.id === this._selectedRuleId && rule.block === this._selectedRuleContents);
     const error = visualModeError(this._selectedRuleContents, rule?.definition);
     if (error) {
       this._visualModeError = error;
@@ -882,77 +900,79 @@ class IntentionalPanel extends HTMLElement {
       .join("");
   }
 
-  _ruleStatus(rule) {
-    if (rule.enabled === false) return "Disabled";
-    if (rule.count > 1) return `${rule.count} targets`;
-    if (rule.target) return rule.target;
-    return "Multi-target or effect";
-  }
-
   _friendlyName(entityId) {
     return this._hass?.states?.[entityId]?.attributes?.friendly_name || entityId;
   }
 
   _ledgerRules() {
-    return this._renderRuleViewModels || buildRuleViewModels(this._uniqueRules(), this._world || {}, this._hass?.states || {});
+    return buildRuleViewModels(this._uniqueRules(), this._world || {}, this._hass?.states || {});
   }
 
-  _renderRules() {
-    const allRules = this._ledgerRules();
-    const query = this._ruleSearch.toLocaleLowerCase();
-    const rules = allRules.filter(rule => (this._rulePhaseFilter === "all" || rule.section === this._rulePhaseFilter) && (this._ruleGroupFilter === "all" || rule.group === this._ruleGroupFilter) && [rule.id, rule.title, rule.group, rule.profile, ...(rule.definition?.labels || []), ...rule.targets.flatMap(target => [target.id, target.title])].join(" ").toLocaleLowerCase().includes(query));
+  _renderRules(allRules = this._ledgerRules()) {
+    const query = this._ruleSearch.trim().toLocaleLowerCase();
+    const phase = this._rulePhaseFilter;
+    const group = this._ruleGroupFilter;
+    const rules = allRules.filter(rule => (phase === "all" || rule.section === phase) && (group === "all" || rule.group === group) && [rule.id, rule.title, rule.group, rule.profile, ...(rule.definition?.labels || []), ...rule.targets.flatMap(target => [target.id, target.title])].join(" ").toLocaleLowerCase().includes(query));
+    if (!allRules.length && this._loadError) return `<div class="empty">Rules could not be read. Use Reload to try again.</div>`;
+    if (!allRules.length && (this._loading || !this._document)) return `<div class="empty">Reading rules…</div>`;
+    if (!allRules.length) return `<div class="empty">No rules yet. Use Create or import below.</div>`;
     const groups = [...new Set(allRules.map(rule => rule.group).filter(Boolean))].sort();
-    const filters = `<div class="rule-filters"><label>Find a rule<input type="search" data-rule-search data-focus-key="rule-search" placeholder="Name, room or target" value="${escapeHtml(this._ruleSearch)}"></label><label>Status<select data-rule-phase data-focus-key="rule-phase">${[["all", "All statuses"], ["attention", "Needs attention"], ["active", "Active now"], ["waiting", "Waiting"], ["disabled", "Disabled / paused"]].map(([value, label]) => `<option value="${value}" ${this._rulePhaseFilter === value ? "selected" : ""}>${label}</option>`).join("")}</select></label>${groups.length ? `<label>Group<select data-rule-group data-focus-key="rule-group"><option value="all">All groups</option>${groups.map(group => `<option value="${escapeHtml(group)}" ${this._ruleGroupFilter === group ? "selected" : ""}>${escapeHtml(group)}</option>`).join("")}</select></label>` : ""}</div>`;
-    if (!rules.length && this._loadError) return `<div class="empty">Rules could not be read. Use Reload to try again.</div>`;
-    if (!rules.length && (this._loading || !this._document)) return `<div class="empty">Reading rules…</div>`;
-    if (!allRules.length) return `<div class="empty">No rules yet. Create one visually or paste YAML in Advanced.</div>`;
+    const narrowed = phase !== "all" || group !== "all";
+    const filtered = Boolean(query) || narrowed;
+    const filters = `<div class="rule-filters"><label>Find a rule<input type="search" data-rule-search data-focus-key="rule-search" placeholder="Name, room or target" value="${escapeHtml(this._ruleSearch)}"></label><details class="rule-filter-details" data-key="filters" data-expanded="${narrowed}"${narrowed ? " open" : ""}><summary>Filters</summary><label>Status<select data-rule-phase data-focus-key="rule-phase">${[["all", "All statuses"], ["attention", "Needs attention"], ["active", "Active now"], ["waiting", "Waiting"], ["disabled", "Disabled / paused"]].map(([value, label]) => `<option value="${value}" ${phase === value ? "selected" : ""}>${label}</option>`).join("")}</select></label>${groups.length ? `<label>Group<select data-rule-group data-focus-key="rule-group"><option value="all">All groups</option>${groups.map(name => `<option value="${escapeHtml(name)}" ${group === name ? "selected" : ""}>${escapeHtml(name)}</option>`).join("")}</select></label>` : ""}</details></div>`;
     if (!rules.length) return `${filters}<div class="empty">No matching rules.</div><button class="secondary" data-action="clear-filters">Clear filters</button>`;
-    const sections = [["Needs attention", "attention"], ["Active now", "active"], ["Waiting", "waiting"], ["Disabled / Paused", "disabled"]];
-    return filters + sections.map(([title, phase]) => {
-      const matches = rules.filter((rule) => rule.section === phase);
+    const owners = new Map();
+    for (const rule of allRules) {
+      for (const { id } of rule.targets) owners.set(id, (owners.get(id) || 0) + 1);
+    }
+    const hasAttention = allRules.some(rule => rule.section === "attention");
+    return filters + [["attention", "Needs attention"], ["active", "Active now"], ["waiting", "Waiting"], ["disabled", "Disabled / Paused"]].map(([key, label]) => {
+      const matches = rules.filter(rule => rule.section === key);
       if (!matches.length) return "";
-      return `<section class="ledger-section" data-key="${phase}"><h2>${title}<span>${matches.length}</span></h2>${matches.map((rule) => `
-        <button class="rule ${this._selectedRuleId === rule.id ? "selected" : ""}" data-rule-id="${escapeHtml(rule.id)}" ${this._selectedRuleId === rule.id ? 'aria-current="true"' : ""}>
-          <span class="rule-title">${escapeHtml(rule.title)}</span><span class="phase">${escapeHtml(rule.phaseText)}</span>
-          <span class="rule-reason">${escapeHtml(this._readableRuleSummary(rule))}</span>
-          <span class="rule-meta">${rule.targetCount ? `${rule.targetCount} target${rule.targetCount === 1 ? "" : "s"}` : rule.definition?.alert ? "Alerts" : rule.definition?.effect ? "Effects" : "No durable targets"}${rule.group ? ` · ${escapeHtml(rule.group)}` : ""}</span>
-        </button>`).join("")}</section>`;
+      const rows = matches.map(rule => this._renderRuleRow(rule, owners)).join("");
+      if (key === "attention") return `<section class="ledger-section" data-key="${key}" role="group" aria-label="${label}">${rows}</section>`;
+      const open = filtered || !hasAttention || matches.some(rule => this._selectedRuleId === rule.id);
+      return `<details class="ledger-section" data-key="${key}" data-expanded="${filtered ? "search" : open}"${open ? " open" : ""}><summary>${label}<span>${matches.length}</span></summary>${rows}</details>`;
     }).join("");
   }
 
-  _readableRuleSummary(rule) {
-    const intents = rule.presentation.intents;
-    const output = intents.length > 1 ? `${intents[0].target}: ${intents[0].requested}; +${intents.length - 1} other targets` : rule.presentation.output;
-    return `${rule.presentation.condition} → ${output}`.replace(/\b[a-z_]+\.[\w]+/g, entity => this._friendlyName(entity));
+  _renderRuleRow(rule, owners) {
+    const selected = this._selectedRuleId === rule.id;
+    return `<button class="rule${selected ? " selected" : ""}" data-rule-id="${escapeHtml(rule.id)}"${selected ? ' aria-current="true"' : ""}><span class="rule-title">${escapeHtml(this._ruleHeading(rule, owners))}</span><span class="rule-reason">${escapeHtml(this._ruleSummary(rule))}</span>${rule.group ? `<span class="rule-meta">${escapeHtml(rule.group)}</span>` : ""}</button>`;
+  }
+
+  _ruleHeading(rule, owners) {
+    const [target] = rule.targets;
+    if (rule.targets.length !== 1 || owners.get(target.id) > 1) return rule.title;
+    return target.title !== target.id ? target.title : rule.title;
   }
 
   _renderOverview() {
     const rules = this._ledgerRules();
     const attention = rules.filter((rule) => rule.section === "attention").length;
     const targets = (this._world?.targets || []).filter(target => target.desired != null);
-    const unconfirmed = targets.filter(target => target.plan_match !== "match").length;
+    const unconfirmed = targets.filter(target => target.plan_match !== "match" || ["unknown", "unavailable"].includes(target.actual?.state)).length;
     const degraded = this._world?.health?.status === "degraded";
-    const title = this._loadError ? "Could not load your rules" : this._worldError ? "Live status unavailable" : !this._world || this._documentLoading ? "Loading intentions…" : degraded ? "Intentional needs attention" : attention ? `${attention} rule${attention === 1 ? " needs" : "s need"} attention` : unconfirmed ? "Some targets are not confirmed aligned" : !rules.length ? "No rules configured" : !targets.length ? "No active target intentions" : "Active targets are aligned";
-    const description = this._worldError ? "Showing the last available snapshot. Refresh to check what is happening now." : !this._world ? "Reading your rules and checking Home Assistant. Alignment has not been checked yet." : degraded ? "The runtime reports a problem. Review the affected rules and Home Assistant integration diagnostics." : attention || unconfirmed ? "Open a rule to see what it requests, what is happening, and what to change." : !targets.length ? "Rules may be waiting, disabled, or producing only Alerts or Effects." : `${targets.length} managed target${targets.length === 1 ? "" : "s"} match the current desired state. Open a rule to understand why.`;
+    const title = this._loadError ? "Could not load your rules" : this._worldError ? "Live status unavailable" : !this._world || this._documentLoading ? "Loading intentions…" : degraded ? "Intentional needs attention" : attention ? `${attention} rule${attention === 1 ? " needs" : "s need"} attention` : unconfirmed ? "Some devices are unconfirmed" : !rules.length ? "No rules configured" : !targets.length ? "No devices under rule control" : "Devices match their rules";
+    const detail = this._loadError ? "Use Reload to try again." : this._worldError && this._world ? "Showing the last available snapshot." : degraded ? "Review the affected rules and Home Assistant integration diagnostics." : "";
     return `<section class="overview">
-      <div class="ledger-head ${this._worldError || attention || unconfirmed || degraded ? "needs-attention" : !this._world ? "loading" : ""}" role="status"><span class="eyebrow">Intent Ledger</span><h2>${escapeHtml(title)}</h2><p>${escapeHtml(description)}</p>${this._worldError ? `<p>${escapeHtml(this._worldError)}</p><button class="secondary" data-action="refresh-world">Retry live status</button>` : ""}${this._worldUpdatedAt && this._world ? `<small>Last checked ${escapeHtml(new Date(this._worldUpdatedAt).toLocaleTimeString())}</small>` : ""}</div>
+      <div class="ledger-head ${this._worldError || attention || unconfirmed || degraded ? "needs-attention" : !this._world ? "loading" : ""}" role="status"><h2>${escapeHtml(title)}</h2>${detail ? `<p>${escapeHtml(detail)}</p>` : ""}${this._worldError ? `<p>${escapeHtml(this._worldError)}</p><button class="secondary" data-action="refresh-world">Retry live status</button>` : ""}${this._worldUpdatedAt && this._world && this._worldError ? `<small>Last checked ${escapeHtml(new Date(this._worldUpdatedAt).toLocaleTimeString())}</small>` : ""}</div>
       ${!this._world && !this._worldError ? `<div class="loading-placeholder" aria-hidden="true">Loading live status…</div>` : ""}
-      <div class="ledger">${this._renderRules()}</div>
-      <details class="create"><summary>Create or import</summary><div class="actions"><button data-action="new-rule">Create Rule</button><button class="secondary" data-action="show-document">Import or edit document YAML</button><button class="secondary" data-action="migration-discover">Migrate HA automation</button></div>${this._renderMigration()}</details>
+      <div class="ledger">${this._renderRules(rules)}</div>
+      <details class="create" data-key="create"><summary>Create or import</summary><div class="actions"><button data-action="new-rule">Create Rule</button><button class="secondary" data-action="show-document">Import or edit document YAML</button><button class="secondary" data-action="migration-discover">Migrate HA automation</button></div>${this._renderMigration()}</details>
     </section>`;
   }
 
   _renderAlertWorkspace() {
     if (this._selectedAlertId) return this._renderAlertDetail();
-    if (this._alertsError) return `<section class="workspace"><div class="ledger-head alert-head"><span class="eyebrow">Alert Ledger</span><h2>Alert state unavailable</h2><p>This workspace could not load. Rules and policy remain available.</p></div><div class="error-box" role="alert">${escapeHtml(this._alertsError)}</div><button class="secondary" data-action="reload-alerts">Retry Alerts</button></section>`;
+    if (this._alertsError) return `<section class="workspace"><div class="ledger-head alert-head"><h2>Alert state unavailable</h2></div><div class="error-box" role="alert">${escapeHtml(this._alertsError)}</div><button class="secondary" data-action="reload-alerts">Retry Alerts</button></section>`;
     const alerts = sortAlerts(this._alerts.filter(alert => alert.state !== "resolved"));
     const resolved = this._resolvedAlerts;
     const firing = alerts.filter((alert) => alert.state === "firing").length;
     return `<section class="workspace">
-      <div class="ledger-head alert-head"><span class="eyebrow">Alert Ledger</span><h2>${this._alertsBusy && !this._alerts.length ? "Loading Alerts…" : firing ? `${firing} firing` : "No Alerts firing"}</h2><p>Current Alert definitions. Resolved occurrences are kept separately below.</p></div>
-      ${this._alertsBusy ? `<div role="status" class="muted">Loading Alerts...</div>` : ""}
+      <div class="ledger-head alert-head"><h2>${this._alertsBusy && !this._alerts.length ? "Loading Alerts…" : firing ? `${firing} firing` : "No Alerts firing"}</h2></div>
       ${alerts.length ? `<div class="alert-ledger">${alerts.map((alert) => this._renderAlertRow(alert)).join("")}</div>` : this._alertsBusy ? `<div class="empty card" role="status">Reading current Alerts…</div>` : `<div class="empty card">No Alert definitions are currently reported.</div>`}
-      ${this._resolvedAlertTotal || this._resolvedAlertsVisible ? `<section class="card"><h3>Resolved history (${this._resolvedAlertTotal})</h3><p>Up to 1,000 resolved instances are retained for up to 30 days. History is fetched only when opened.</p><button class="secondary" data-action="toggle-resolved">${this._resolvedAlertsVisible ? "Hide resolved history" : "Show resolved history"}</button>${this._resolvedAlertsVisible ? `<button class="secondary" data-action="refresh-resolved" ${this._resolvedBusy ? "disabled" : ""}>Refresh history</button>${this._resolvedError ? `<p role="alert">${escapeHtml(this._resolvedError)}</p>` : ""}<div class="alert-ledger">${resolved.map(alert => this._renderAlertRow(alert)).join("")}</div><p>${this._resolvedBusy ? "Loading history…" : `Showing ${resolved.length} of ${this._resolvedAlertTotal}, newest first.`}</p>${this._resolvedCursor ? `<button class="secondary" data-action="more-resolved" ${this._resolvedBusy ? "disabled" : ""}>Show 25 more</button>` : ""}` : ""}</section>` : ""}
+      ${this._resolvedAlertTotal || this._resolvedAlertsVisible ? `<section class="card"><h3>Resolved history (${this._resolvedAlertTotal})</h3><button class="secondary" data-action="toggle-resolved">${this._resolvedAlertsVisible ? "Hide resolved history" : "Show resolved history"}</button>${this._resolvedAlertsVisible ? `<button class="secondary" data-action="refresh-resolved" ${this._resolvedBusy ? "disabled" : ""}>Refresh history</button>${this._resolvedError ? `<p role="alert">${escapeHtml(this._resolvedError)}</p>` : ""}<div class="alert-ledger">${resolved.map(alert => this._renderAlertRow(alert)).join("")}</div><p>${this._resolvedBusy ? "Loading history…" : `Showing ${resolved.length} of ${this._resolvedAlertTotal}, newest first.`}</p>${this._resolvedCursor ? `<button class="secondary" data-action="more-resolved" ${this._resolvedBusy ? "disabled" : ""}>Show 25 more</button>` : ""}` : ""}</section>` : ""}
     </section>`;
   }
 
@@ -1003,14 +1023,14 @@ class IntentionalPanel extends HTMLElement {
     const reviewed = this._policyStage === "Reviewed" && this._policyReviewedFingerprint === fingerprint;
     const generation = this._policyDocument?.generation || "not loaded";
     return `<section class="workspace policy-workspace">
-      <div class="ledger-head policy-head"><span class="eyebrow">Administrator workspace</span><h2>Alerting Policy YAML</h2><p>Edit routing policy, check it against current firing Alerts, then add optional synthetic cases before publishing.</p></div>
+      <div class="ledger-head policy-head"><h2>Alert routing</h2></div>
       ${this._policyError ? `<div class="error-box" role="alert">${escapeHtml(this._policyError)}</div>` : ""}
       ${this._policyConfirmation ? `<div class="warning-box" role="alert"><strong>Confirm delivery fanout increase</strong><p>The server projected ${escapeHtml(this._policyConfirmation.fanout ?? "a larger")} Receiver destination${this._policyConfirmation.fanout === 1 ? "" : "s"}. Publish only if this spike is intentional.</p><button data-action="policy-confirm-spike" ${this._policyBusy ? "disabled" : ""}>Confirm spike and publish</button></div>` : ""}
       ${!this._policyLoaded ? `<section class="card"><div role="status">${this._policyBusy ? "Loading Alerting Policy..." : "Alerting Policy unavailable."}</div>${this._policyError ? `<button class="secondary" data-action="reload-policy">Retry policy</button>` : ""}</section>` : `
         <section class="two-pane policy-layout">
-          <div class="card editor-stack"><div class="card-header"><div><h2>Policy document</h2><p>Generation ${escapeHtml(generation)}</p></div><span class="stage-badge">${escapeHtml(this._policyStage)}</span></div><textarea class="yaml-editor policy-yaml" data-policy-yaml data-focus-key="policy-yaml" spellcheck="false">${escapeHtml(this._policyContents)}</textarea></div>
+          <div class="card editor-stack"><div class="card-header"><div><h2>Policy document</h2><p>Generation ${escapeHtml(generation)}</p></div><span class="stage-badge">${escapeHtml(this._policyStage)}</span></div><textarea class="yaml-editor policy-yaml" aria-label="Alert policy YAML" data-policy-yaml data-focus-key="policy-yaml" spellcheck="false">${escapeHtml(this._policyContents)}</textarea></div>
           <div class="editor-stack">
-            <section class="card form-card"><div><span class="eyebrow">Current + synthetic preview</span><h2>Additional Alert labels</h2><p>Current firing Alerts are included automatically. Add JSON fixtures for situations not currently firing.</p></div><textarea class="small-textarea mono synthetic-alerts" data-policy-alerts data-focus-key="policy-alerts" spellcheck="false">${escapeHtml(this._policySyntheticText)}</textarea></section>
+            <section class="card form-card"><div><h2>Test alerts</h2><p>Current alerts are included. Add optional examples in JSON.</p></div><textarea class="small-textarea mono synthetic-alerts" aria-label="Test alerts JSON" data-policy-alerts data-focus-key="policy-alerts" spellcheck="false">${escapeHtml(this._policySyntheticText)}</textarea></section>
             <section class="card"><h2>Check</h2>${this._policyCheck?.valid === true ? `<div class="ok">Policy YAML checked successfully.</div>` : this._policyCheck?.errors?.length ? `<div class="error-box" role="alert">${this._policyCheck.errors.map(escapeHtml).join("<br>")}</div>` : `<p>Check parses and validates the candidate with no synthetic Alerts.</p>`}</section>
             <section class="card policy-preview"><span class="eyebrow">Synthetic preview</span><h2>Routing result</h2>${renderPolicyPreview(this._policyPreview)}</section>
             <section class="card form-card"><h2>Test Receiver</h2><p>Send one administrator-requested, rate-limited test through every destination in a configured Receiver.</p><label class="field"><span>Receiver name</span><input data-receiver-test-name value="${escapeHtml(this._receiverTestName)}" placeholder="household"></label><button class="secondary" data-action="policy-test-receiver" ${this._policyBusy || !this._receiverTestName.trim() ? "disabled" : ""}>Send test</button>${this._receiverTestResult ? `<p role="status">${escapeHtml(this._receiverTestResult)}</p>` : ""}</section>
@@ -1024,19 +1044,172 @@ class IntentionalPanel extends HTMLElement {
   _renderRuleDetail() {
     const rule = this._ledgerRules().find((item) => item.id === this._selectedRuleId);
     if (!rule) return this._renderOverview();
-    const targets = rule.targets.map(target => this._renderTargetExplanation(target)).join("") || `<div class="empty">No durable Targets. This Rule may only produce Alerts or Effects.</div>`;
-    const competing = rule.competing.length ? `<section><h3>Other rules affecting these targets</h3><p>A rule can be active without controlling every field. Authority wins first, then confidence, then recency. Caps, floors and other modifiers also contribute.</p>${rule.competing.map((item) => `<p>${this._ruleLink(item.rule_id || item.id)} · ${escapeHtml(item.state || "active")}</p>`).join("")}</section>` : "";
-    const conditions = rule.presentation.evidence.map(item => `<li><strong>${escapeHtml(this._friendlyName(item.entity))}</strong><span>Expected: ${escapeHtml(item.expected)} · Current HA value: ${escapeHtml(this._hass?.states?.[item.entity]?.state ?? "not reported")}</span></li>`).join("");
     const editorError = visualModeError(rule.block, rule.definition);
-    return `<article class="detail card"><div class="sticky-top"><button class="secondary back" data-action="back">Back</button><span>${escapeHtml(rule.title)}</span></div>
-      ${this._worldError ? `<div class="warning-box" role="status">Live status unavailable. These explanations use the last snapshot. <button class="secondary" data-action="refresh-world">Retry</button></div>` : ""}
-      <span class="eyebrow">${escapeHtml(rule.phaseText)}</span><h2>${escapeHtml(rule.title)}</h2><p class="summary">${escapeHtml(explainRuleStatus(rule))}</p>
-      <section><h3>Why this rule is active or waiting</h3>${rule.reason ? `<p>Purpose: ${escapeHtml(rule.reason)}</p>` : ""}<p>${escapeHtml(describeCondition(rule))}</p>${conditions ? `<ul class="evidence-list">${conditions}</ul>` : ""}${rule.blocked_by?.length ? `<p>Blocked by: ${rule.blocked_by.map(id => this._ruleLink(id)).join(", ")}</p>` : ""}<button class="secondary small" data-action="edit-section" data-section="conditions">${editorError ? "Edit condition in YAML" : "Change when this applies"}</button></section>
-      <section><h3>Targets: requested, resolved and actual</h3>${targets}<button class="secondary small" data-action="edit-section" data-section="targets">Change desired state</button></section>${competing}
-      ${rule.history.length ? `<details><summary>Recent reconciliation decisions</summary>${rule.history.map((item) => `<p>${escapeHtml(item.reason || item.status || (item.kind || "Service plan recorded").replaceAll("_", " "))}</p>`).join("")}</details>` : ""}
-      <section><h3>How to change this behavior</h3><p>Change <strong>When</strong> to choose the situation, <strong>Targets</strong> to change the requested values, or <strong>Keep</strong> if it stays active too long. Edits remain a draft until you check, review and publish them.</p><div class="actions"><button class="secondary small" data-action="edit-section" data-section="hold">Change how long it stays active</button><button class="secondary small" data-action="edit-section" data-section="enabled">Enable or disable this rule</button></div></section>
-      ${editorError ? `<p class="muted">${escapeHtml(editorError)}</p>` : ""}<div class="detail-actions"><button data-action="edit-rule">${editorError ? "Edit YAML" : "Edit guided"}</button><button class="secondary" data-action="show-yaml-rule">View source</button></div>
+    const [target] = rule.targets;
+    const heading = rule.targets.length === 1 && target.title !== target.id ? target.title : rule.title;
+    const active = this._ruleIsActive(rule);
+    const matching = [], unavailable = [], remaining = [];
+    for (const target of rule.targets) {
+      const health = this._targetHealth(target);
+      if (health === "match") matching.push(target);
+      else if (health === "unavailable") unavailable.push(target);
+      else if (rule.targets.length > 1 || !["mismatch", "unknown"].includes(health)) remaining.push(target);
+    }
+    const attention = this._worldError || rule.section === "attention" || (active && matching.length < rule.targets.length) || unavailable.length > 0;
+    const tone = attention ? "attention" : active && matching.length ? "ok" : "neutral";
+    const targetRows = targets => targets.map(target => this._renderTargetExplanation(target, rule.targets.length > 1)).join("");
+    const conditions = rule.presentation.evidence.map(item => {
+      const current = this._displayState(item.entity, this._hass?.states?.[item.entity]?.state);
+      const expected = this._conditionExpected(item);
+      const when = rule.definition?.while ?? rule.definition?.observe ?? rule.definition?.when;
+      const direct = typeof when === "object" && when && Object.hasOwn(when, item.entity);
+      return [this._friendlyName(item.entity), direct && expected && current !== expected ? `${current} · needs ${expected}` : current];
+    });
+    const rawConditions = rule.presentation.evidence.map(item => [item.entity, `${this._hass?.states?.[item.entity]?.state ?? "unknown"} · needs ${item.expected}`]);
+    const showStatusExplanation = rule.error || ["held", "lingering"].includes(rule.phase);
+    const conditionHeading = rule.blocked_by?.length ? "What blocks this rule" : active ? "Why this rule applies" : rule.section === "waiting" && rule.statusKnown ? "Why this rule is waiting" : "When this rule applies";
+    const technicalKey = escapeHtml(`rule-technical:${rule.id}`);
+    const matchingKey = escapeHtml(`rule-matching:${rule.id}`);
+    const historyKey = escapeHtml(`rule-reconciliation:${rule.id}`);
+    return `<article class="detail card rule-detail" data-key="rule-detail:${escapeHtml(rule.id)}">
+      <button class="secondary back rule-detail-back" data-action="back">All rules</button>
+      <div class="rule-detail-heading">${deviceIcon(rule.targets.length === 1 ? rule.targets[0].id : "")}<h1 data-focus-key="rule-detail-title" tabindex="-1">${escapeHtml(heading)}</h1></div>
+      ${this._worldError ? `<div class="warning-box" role="status">${this._world ? "Live status unavailable. Showing the last snapshot." : "Live status unavailable."} <button class="secondary" data-action="refresh-world">Retry live status</button></div>` : ""}
+      <p class="rule-status" data-tone="${tone}" role="status">${escapeHtml(this._ruleSummary(rule, { includeActual: true }))}</p>
+      ${unavailable.length ? `<section class="rule-detail-section"><h2>Unavailable</h2>${targetRows(unavailable)}</section>` : ""}
+      ${remaining.length ? `<section class="rule-detail-section"><h2>${rule.targets.length === 1 ? "Device" : "Other devices"}</h2>${targetRows(remaining)}</section>` : ""}
+      ${matching.length && rule.targets.length > 1 ? `<details class="rule-disclosure" data-key="${matchingKey}" data-focus-key="${matchingKey}"><summary data-focus-key="${matchingKey}:summary">${matching.length} matching device${matching.length === 1 ? "" : "s"}</summary>${targetRows(matching)}</details>` : ""}
+      ${this._renderCompetingRules(rule)}
+      <section class="rule-detail-section"><h2>${conditionHeading}</h2>
+        ${showStatusExplanation ? `<p>${escapeHtml(explainRuleStatus(rule))}</p>` : ""}
+        ${conditions.length || rule.title !== heading ? renderDetailValues([...conditions, ...(rule.title !== heading ? [["Rule", rule.title]] : [])]) : ""}
+        ${!conditions.length ? `<p>${escapeHtml(describeCondition(rule))}</p>` : ""}
+        ${rule.blocked_by?.length ? `<div class="actions">${rule.blocked_by.map(id => this._ruleLink(id)).join("")}</div>` : ""}
+      </section>
+      ${this._renderRuleAlerts(rule)}
+      <details class="rule-disclosure" data-key="${technicalKey}" data-focus-key="${technicalKey}">
+        <summary data-focus-key="${technicalKey}:summary">Technical details</summary>
+        ${renderDetailValues([["Rule ID", rule.id], ...(conditions.length ? [["Condition", describeCondition(rule)]] : []), ["Outputs", describeIntent(rule)], ...rawConditions])}
+        ${rule.targets.map(target => this._renderTargetTechnical(target)).join("")}
+        ${rule.history.length ? `<details class="rule-disclosure" data-key="${historyKey}" data-focus-key="${historyKey}"><summary data-focus-key="${historyKey}:summary">Recent reconciliation decisions</summary><ul class="evidence-list">${rule.history.map(item => `<li>${escapeHtml(item.reason || item.status || (item.kind || "Service plan recorded").replaceAll("_", " "))}</li>`).join("")}</ul></details>` : ""}
+        ${editorError ? `<p class="muted">${escapeHtml(editorError)}</p>` : ""}
+        <div class="actions"><button class="secondary small" data-action="show-yaml-rule">View source</button>${editorError ? "" : `<button class="secondary small" data-action="edit-section" data-section="conditions">Change when this applies</button><button class="secondary small" data-action="edit-section" data-section="targets">Change desired state</button><button class="secondary small" data-action="edit-section" data-section="hold">Change how long it stays active</button><button class="secondary small" data-action="edit-section" data-section="enabled">Enable or disable this rule</button>`}</div>
+      </details>
+      <div class="rule-detail-actions"><button data-action="edit-rule">${editorError ? "Edit YAML" : "Edit rule"}</button></div>
     </article>`;
+  }
+
+  _ruleIsActive(rule) {
+    return rule.enabled !== false && !rule.paused && Boolean(rule.active || rule.active_intent_count || ["active", "held", "lingering"].includes(rule.phase));
+  }
+
+  _displayState(entityId, value) {
+    const state = readableScalar(value);
+    const deviceClass = this._hass?.states?.[entityId]?.attributes?.device_class;
+    if (entityId.startsWith("binary_sensor.") && (state === "on" || state === "off")) {
+      if (deviceClass === "motion") return state === "on" ? "Detected" : "No motion";
+      if (deviceClass === "occupancy" || deviceClass === "presence") return state === "on" ? "Occupied" : "Unoccupied";
+      if (["door", "garage_door", "opening", "window"].includes(deviceClass)) return state === "on" ? "Open" : "Closed";
+    }
+    return capitalize(state.replaceAll("_", " "));
+  }
+
+  _conditionExpected(item) {
+    if (!item.expected || item.expected.startsWith("{") || item.expected.startsWith("[")) return "";
+    return this._displayState(item.entity, item.expected);
+  }
+
+  _targetActual(target) {
+    const state = this._hass?.states?.[target.id];
+    const actual = target.actual ?? state;
+    if (actual != null && typeof actual === "object") return actual;
+    return { state: actual, attributes: state?.state === actual ? state?.attributes : undefined };
+  }
+
+  _brightnessPercent(value) {
+    const scalar = value?.brightness_pct ?? value?.brightness;
+    if (typeof scalar !== "number" && (typeof scalar !== "string" || !scalar.trim())) return null;
+    const percent = Number(scalar) * (value.brightness_pct == null ? 100 / 255 : 1);
+    return Number.isFinite(percent) && percent >= 0 && percent <= 100 ? `${Math.round(percent)}%` : null;
+  }
+
+  _targetState(target, value, { expected = false } = {}) {
+    if (value == null) return "";
+    const state = typeof value === "object" ? value.state : value;
+    const attributes = typeof value === "object" ? (value.attributes || value) : {};
+    const brightness = this._brightnessPercent(attributes);
+    if (brightness && (state === "on" || state === true || (expected && state == null))) {
+      return expected ? brightness : `On at ${brightness}`;
+    }
+    const fields = ["temperature", "percentage", "position", "volume_level", "mode"];
+    const field = fields.find(key => attributes[key] != null);
+    if (expected && field && (state == null || state === "on" || state === true)) {
+      if (field === "temperature") return `${attributes[field]}°`;
+      if (field === "percentage" || field === "position") return `${attributes[field]}%`;
+      if (field === "volume_level" && Number.isFinite(Number(attributes[field]))) return `${Math.round(Number(attributes[field]) * 100)}% volume`;
+      return this._displayState(target.id, attributes[field]);
+    }
+    if (state != null && state !== "unknown" && state !== "") return this._displayState(target.id, state);
+    return expected && Object.keys(attributes).length ? formatValue(attributes) : "";
+  }
+
+  _targetHealth(target) {
+    const projection = target.projection || {};
+    const runtime = projection.reconciliation || {};
+    const state = this._targetActual(target).state;
+    if (state === "unavailable") return "unavailable";
+    if (projection.manual_override) return "manual";
+    if (projection.policy_denial || runtime.policy_denial) return "blocked";
+    if (runtime.retry) return "retry";
+    if (runtime.shadow) return "shadow";
+    if (projection.dismissed_rule_ids?.length) return "dismissed";
+    if (runtime.pending_drift) return "drift";
+    if (runtime.transition_suppressed) return "transition";
+    if (state == null || state === "unknown" || state === "") return "unknown";
+    if (projection.plan_match === "match") return "match";
+    if (projection.plan_match === "mismatch") return "mismatch";
+    return "unknown";
+  }
+
+  _targetStatus(target) {
+    const actual = this._targetState(target, this._targetActual(target)) || "State unknown";
+    const expected = this._targetState(target, target.projection?.desired, { expected: true });
+    const health = this._targetHealth(target);
+    const qualifiers = {
+      manual: "manual control", blocked: "blocked by target policy", retry: "retrying", shadow: "shadow mode",
+      dismissed: "rules dismissed", drift: "checking change", transition: "transition in progress", match: "as expected",
+    };
+    if (qualifiers[health]) return `${actual} · ${qualifiers[health]}`;
+    if (expected) return `${actual} · expected ${expected}${health === "unknown" && actual !== "State unknown" ? " · unconfirmed" : ""}`;
+    return health === "unknown" && actual !== "State unknown" ? `${actual} · match unconfirmed` : actual;
+  }
+
+  _ruleSummary(rule, { includeActual = false } = {}) {
+    const { targets } = rule;
+    if (rule.enabled === false || rule.paused || rule.error || rule.blocked_by?.length || !rule.statusKnown) return rule.phaseText;
+    if (!this._ruleIsActive(rule)) {
+      if (rule.for_remaining_ms != null) return `Waiting · starts ${formatRemaining(rule.for_remaining_ms)} if conditions stay true`;
+      const condition = rule.definition?.while ?? rule.definition?.observe ?? rule.definition?.when;
+      const [evidence] = rule.presentation.evidence;
+      const simple = evidence && condition && typeof condition === "object" && Object.keys(condition).length === 1 && Object.hasOwn(condition, evidence.entity);
+      const expected = simple ? this._conditionExpected(evidence) : "";
+      const waiting = expected ? `Waiting · ${this._friendlyName(evidence.entity)} needs to be ${expected.toLocaleLowerCase()}` : rule.phaseText;
+      const actual = includeActual && targets.length === 1 && this._targetState(targets[0], this._targetActual(targets[0]));
+      return actual ? `${actual} · ${waiting.charAt(0).toLowerCase()}${waiting.slice(1)}` : waiting;
+    }
+    if (targets.length === 1) return this._targetStatus(targets[0]);
+    if (!targets.length) return rule.phaseText;
+    const results = targets.map(target => this._targetHealth(target));
+    const matching = results.filter(result => result === "match").length;
+    const unavailable = results.filter(result => result === "unavailable").length;
+    const unknown = results.filter(result => result === "unknown").length;
+    const other = targets.length - matching - unavailable - unknown;
+    return [
+      `${matching} of ${targets.length} match`,
+      unavailable ? `${unavailable} unavailable` : "",
+      unknown ? `${unknown} unconfirmed` : "",
+      other ? `${other} to check` : "",
+    ].filter(Boolean).join(" · ");
   }
 
   _ruleLink(ruleId) {
@@ -1044,19 +1217,76 @@ class IntentionalPanel extends HTMLElement {
     return authored ? `<button class="link-button" data-rule-id="${escapeHtml(authored.id)}">${escapeHtml(authored.reason || authored.id)}</button>` : escapeHtml(ruleId || "Manual override");
   }
 
-  _renderTargetExplanation(target) {
-    const projection = target.projection;
-    const runtime = projection.reconciliation || {};
+  _renderTargetExplanation(target, showName = true) {
+    const projection = target.projection || {};
+    const status = this._targetHealth(target);
     const manual = projection.manual_override;
-    const why = targetExplanation(projection);
+    const entityState = this._hass?.states?.[target.id];
+    const unavailableSince = status === "unavailable" && entityState?.state === "unavailable" && entityState.last_changed;
+    const explanation = manual ? targetExplanation({ manual_override: manual })
+      : ["match", "mismatch", "unavailable", "unknown"].includes(status) ? "" : targetExplanation(projection);
+    return `<article class="rule-target" data-key="target:${escapeHtml(target.id)}">
+      ${showName ? `<h3>${escapeHtml(target.title)}</h3><p>${escapeHtml(this._targetStatus(target))}</p>` : ""}
+      ${unavailableSince ? `<p>Unavailable since ${escapeHtml(formatTimestamp(unavailableSince))}</p>` : ""}
+      ${explanation ? `<p>${escapeHtml(explanation)}</p>` : ""}
+      ${manual ? `<p>${escapeHtml(manual.revealed_after_withdrawal ? `If you resume now, rules would request ${this._targetState(target, manual.revealed_after_withdrawal.value, { expected: true })}.` : "There is no active rule request to resume.")}</p><button class="secondary" data-action="clear-override" data-target="${escapeHtml(target.id)}" data-focus-key="resume:${escapeHtml(target.id)}" ${this._busy ? "disabled" : ""}>Resume rule control now</button>` : ""}
+      <button class="link-button" data-action="open-entity" data-entity-id="${escapeHtml(target.id)}" data-focus-key="device:${escapeHtml(target.id)}">Open in Home Assistant</button>
+    </article>`;
+  }
+
+  _renderTargetTechnical(target) {
+    const projection = target.projection || {};
     const fields = (projection.fields || []).map(field => `<li><strong>${escapeHtml(field.field)}: ${escapeHtml(formatValue(field.value))}</strong><span>Set by ${this._ruleLink(field.provider?.rule_id)}${field.provider?.authority ? ` · ${escapeHtml(field.provider.authority)} authority` : ""}</span>${(field.modifiers || []).map(item => `<span>${escapeHtml(item.operation)} ${escapeHtml(formatValue(item.value))} from ${this._ruleLink(item.rule_id)}</span>`).join("")}${(field.losing_providers || []).length ? `<span>Overrides ${field.losing_providers.map(item => this._ruleLink(item.rule_id)).join(", ")}</span>` : ""}</li>`).join("");
-    return `<article class="target-explanation"><div class="target-line"><div><strong>${escapeHtml(target.title)}</strong><small>${escapeHtml(target.id)}</small></div><button class="secondary small" data-action="open-entity" data-entity-id="${escapeHtml(target.id)}">Open in Home Assistant</button></div><dl class="detail-values"><div><dt>This rule requests</dt><dd>${escapeHtml(target.requested || "See rule source")}</dd></div><div><dt>Resolved desired state</dt><dd>${escapeHtml(projection.desired == null ? "No active desired state reported" : formatValue(projection.desired))}</dd></div><div><dt>Actual Home Assistant state</dt><dd>${escapeHtml(formatValue(target.actual))}</dd></div></dl><p class="${target.aligned && !manual && !runtime.retry ? "aligned" : "attention"}">${escapeHtml(why)}</p>${fields ? `<ul class="evidence-list">${fields}</ul>` : ""}${manual ? `<p>When the manual override ends: ${escapeHtml(manual.revealed_after_withdrawal ? formatValue(manual.revealed_after_withdrawal.value) : "no underlying desired state is currently reported")}. This can change as rules are evaluated.</p><button class="secondary small" data-action="clear-override" data-target="${escapeHtml(target.id)}" ${this._busy ? "disabled" : ""}>Resume rule control now</button>` : ""}</article>`;
+    return `<section class="rule-detail-section" data-key="target-technical:${escapeHtml(target.id)}">
+      <h3>${escapeHtml(target.title)}</h3>
+      ${renderDetailValues([["Entity", target.id], ["This rule requests", target.requested || "See rule source"], ["Resolved desired state", projection.desired == null ? "No active desired state reported" : formatValue(projection.desired)], ["Actual Home Assistant state", formatValue(target.actual ?? this._targetActual(target).state)]])}
+      <p>${escapeHtml(targetExplanation(projection))}</p>
+      ${fields ? `<ul class="evidence-list">${fields}</ul>` : ""}
+      <button class="link-button" data-action="open-entity" data-entity-id="${escapeHtml(target.id)}" data-focus-key="device-technical:${escapeHtml(target.id)}">Open in Home Assistant</button>
+    </section>`;
+  }
+
+  _renderCompetingRules(rule) {
+    const modified = rule.targets.flatMap(target => (target.projection?.fields || []).filter(field => field.modifiers?.length).map(field => ({target, field})));
+    if (!modified.length && !rule.competing.length) return "";
+    const contributors = new Set(modified.flatMap(({field}) => [field.provider?.rule_id, ...field.modifiers.map(item => item.rule_id)]));
+    const others = rule.competing.filter(item => !contributors.has(item.rule_id || item.id));
+    const fieldValue = (target, field, value) => this._targetState(target, { [field]: value }, { expected: true });
+    const operationLabels = { cap: "Limit to", floor: "At least", offset: "Adjust by", multiply: "Multiply by" };
+    const changes = modified.map(({target, field}) => {
+      const result = fieldValue(target, field.field, field.value);
+      const provider = this._uniqueRules().find(item => field.provider?.rule_id === item.id || field.provider?.rule_id?.startsWith(`${item.id}:`));
+      const definition = provider?.definition;
+      const emit = [definition?.emit].flat().find(item => item?.target === target.id);
+      const requested = definition?.intent?.[target.id]?.[field.field] ?? emit?.set?.[field.field];
+      const baseline = requested == null || typeof requested === "object" ? "Sets the starting value" : fieldValue(target, field.field, requested);
+      return `<section class="rule-detail-section"><h2>Why ${escapeHtml(result)}?${rule.targets.length > 1 ? ` <small>${escapeHtml(target.title)}</small>` : ""}</h2><dl class="detail-values">
+        ${field.provider ? `<div><dt>${this._ruleLink(field.provider.rule_id)}</dt><dd>${escapeHtml(baseline)}</dd></div>` : ""}
+        ${field.modifiers.map(item => `<div><dt>${this._ruleLink(item.rule_id)}</dt><dd>${escapeHtml(operationLabels[item.operation] || item.operation)} ${escapeHtml(item.operation === "multiply" ? readableScalar(item.value) : fieldValue(target, field.field, item.value))}</dd></div>`).join("")}
+      </dl></section>`;
+    }).join("");
+    const labels = { winning: "Sets the value", losing: "Active", blocked: "Blocked", dismissed: "Manually dismissed" };
+    return changes + (others.length ? `<section class="rule-detail-section"><h2>Other rules affecting these devices</h2><dl class="detail-values">${others.map(item => `<div><dt>${this._ruleLink(item.rule_id || item.id)}</dt><dd>${escapeHtml(labels[item.state] || "Active")}</dd></div>`).join("")}</dl></section>` : "");
+  }
+
+  _renderRuleAlerts(rule) {
+    const alerts = sortAlerts((this._world?.alerts || []).filter(alert => alert.rule_id === rule.id || alert.rule_id?.startsWith(`${rule.id}:`)));
+    if (!alerts.length) return "";
+    const labels = { firing: "Firing", pending: "Pending", inactive: "Inactive", resolved: "Resolved" };
+    return `<section class="rule-detail-section"><h2>Alerts</h2><dl class="detail-values">${alerts.map(alert => {
+      const title = escapeHtml(alert.summary || alert.name || "Alert");
+      const state = labels[alert.state] || "Status unavailable";
+      return `<div><dt>${alert.instance_id ? `<button class="link-button" data-action="open-alert-detail" data-instance-id="${escapeHtml(alert.instance_id)}">${title}</button>` : title}</dt><dd>${state}${alert.evaluation_status === "stale" ? " · stale evaluation" : ""}</dd></div>`;
+    }).join("")}</dl></section>`;
   }
 
   _editSection(section) {
     this._screen = "edit";
     this._render();
     const element = this.shadowRoot.querySelector(`[data-edit-section="${selectorEscape(section)}"]`) || this.shadowRoot.querySelector(".yaml-editor");
+    for (let parent = element; parent; parent = parent.parentElement) {
+      if (parent.matches("details")) parent.open = true;
+    }
     element?.scrollIntoView({ block: "start" });
     (element?.matches("textarea") ? element : element?.querySelector("input, select, textarea"))?.focus({ preventScroll: true });
     this._queueValidate();
@@ -1087,58 +1317,153 @@ class IntentionalPanel extends HTMLElement {
 
   _renderVisualEditor() {
     const form = this._selectedRuleForm;
+    const isNew = this._selectedRuleId === "__new__";
+    const alerts = [form.alert, ...(form.alerts || [])].filter(Boolean);
+    const hasTarget = form.intents.some(intent => intent.target.trim());
+    const showTargets = isNew || hasTarget || (!alerts.length && !form.effects.length);
+    const target = form.intents.length === 1 ? form.intents[0].target : "";
+    const title = isNew ? "New rule" : `Edit ${target ? this._friendlyName(target) : form.reason || form.id || "rule"}`;
+    const when = !isNew && this._renderWhenShortcut(form);
+    const brightness = !isNew && this._renderBrightnessShortcut(form);
+    const source = this._visualRuleSource();
+    const settings = `<section class="form-card" data-edit-section="enabled">
+      <h3>Rule settings</h3>
+      <div class="form-grid">
+        ${inputField("ID", "id", form.id, "new-rule", "Rule ID used for status, history, and switches")}
+        ${selectField("Enabled", "enabled", String(form.enabled), [["true", "Enabled"], ["false", "Disabled"]])}
+        ${inputField("Reason", "reason", form.reason, "Turn on the sofa lamp when the room is occupied", "Shown in explanations")}
+      </div>
+    </section>`;
+    const alertControls = `<section class="form-card">
+      <div class="section-title"><h3>Alerts</h3><button class="secondary" data-action="add-alert" ${alerts.length >= 16 ? "disabled" : ""}>Add Alert</button></div>
+      ${alerts.map((alert, index) => this._renderAlertForm(alert, index)).join("")}
+    </section>`;
+    const effectControls = `<section class="form-card">
+      <div class="section-title"><h3>Effects</h3><button class="secondary" data-action="add-effect">Add Effect</button></div>
+      ${form.effects.map((effect, index) => this._renderEffect(effect, index)).join("")}
+    </section>`;
     return `
-      <section class="editor-stack" data-form-root>
+      <section class="card visual-editor editor-stack" data-form-root aria-label="Visual rule editor">
         ${this._renderEditBack()}
-        <p class="muted">Publishing guided edits normalizes this Rule's YAML formatting and comments. Use YAML mode to preserve source formatting.</p>
-        <section class="card hero-card">
-          <div class="hero-row">
-            <div>
-               <span class="eyebrow">Rule editor · Edit studio</span>
-              <h2>${escapeHtml(form.id || "New rule")}</h2>
-               <p>Build a durable <code>while → intent</code> Rule in the Visual rule editor. Every change can be checked and simulated before it reaches Home Assistant storage.</p>
-            </div>
-            <div class="mode-switch">
-              <button class="secondary small" data-action="show-yaml-rule">Edit YAML</button>
-              <button class="secondary small" data-action="show-document">Document YAML</button>
-            </div>
+        <h2 class="editor-heading">${deviceIcon(target)}${escapeHtml(title)}</h2>
+        ${isNew ? settings : ""}
+        ${when || this._renderConditionSettings(form)}
+        ${showTargets ? brightness || this._renderTargetSettings(form) : ""}
+        ${!showTargets && alerts.length ? alertControls : ""}
+        ${!showTargets && form.effects.length ? effectControls : ""}
+        <details class="advanced editor-disclosure" data-focus-key="editor-yaml" data-editor-disclosure="yaml">
+          <summary>View YAML</summary>
+          <p>Guided edits reformat YAML and may remove comments. Edit YAML directly to keep the source formatting.</p>
+          <pre data-rule-source>${escapeHtml(source ?? "Fix the draft fields to see its YAML.")}</pre>
+          <div class="actions">
+            <button class="secondary small" data-action="show-yaml-rule" ${source === null ? "disabled" : ""}>Edit YAML</button>
+            <button class="secondary small" data-action="show-document">Document YAML</button>
           </div>
-        </section>
-        <section class="card form-card" data-edit-section="enabled">
-          <h3>Name &amp; description</h3>
-          <div class="form-grid">
-            ${inputField("ID", "id", form.id, "new-rule", "Rule ID used for status, history, and switches")}
-            ${selectField("Enabled", "enabled", String(form.enabled), [["true", "Enabled"], ["false", "Disabled"]])}
-            ${inputField("Reason", "reason", form.reason, "Turn on the sofa lamp when the room is occupied", "Shown in diagnostics and explanations")}
+        </details>
+        <details class="advanced editor-disclosure" data-focus-key="editor-options" data-editor-disclosure="rule-options">
+          <summary>Advanced</summary>
+          <div class="editor-stack">
+            ${when ? this._renderConditionSettings(form, true) : ""}
+            ${brightness || !showTargets ? this._renderTargetSettings(form, Boolean(brightness)) : ""}
+            ${isNew ? "" : settings}
+            <section class="form-card">
+              <h3>Organisation</h3>
+              <label class="field"><span>Notes</span><textarea class="small-textarea" data-field="notes" data-focus-key="field-notes" name="notes">${escapeHtml(form.notes)}</textarea></label>
+              <div class="form-grid">${inputField("Labels", "labels", form.labels, "living-room, lighting", "Comma-separated")}${inputField("Group", "group", form.group, "living-room-lighting")}${inputField("Profile", "profile", form.profile, "settled")}</div>
+            </section>
+            <section class="form-card" data-edit-section="hold">
+              <h3>Timing</h3>
+              ${selectField("Keep behavior", "holdMode", form.holdMode, [["none", "No hold"], ["after", "Keep for duration"], ["until_for", "Until condition stays true"], ["while_after", "While condition, then duration"]])}
+              ${this._renderHold(form)}
+              ${inputField("Activate after", "after", form.after, "5m", "Optional dwell before first activation")}
+            </section>
+            ${showTargets || !alerts.length ? alertControls : ""}
+            ${showTargets || !form.effects.length ? effectControls : ""}
+            <section class="form-card"><h3>Resolution</h3><div class="form-grid">${selectField("Authority", "authority", form.authority, [["sensor", "Sensor"], ["automation", "Automation"], ["user", "User"]])}${inputField("Confidence", "confidence", form.confidence, "0.8")}</div></section>
           </div>
-          <label class="field wide"><span>Notes</span><textarea class="small-textarea" data-field="notes" data-focus-key="field-notes" name="notes" placeholder="Private authoring notes">${escapeHtml(form.notes)}</textarea></label>
-          <details class="advanced"><summary>Organisation</summary><div class="form-grid">${inputField("Labels", "labels", form.labels, "living-room, lighting", "Comma-separated")}${inputField("Group", "group", form.group, "living-room-lighting")}${inputField("Profile", "profile", form.profile, "settled")}</div></details>
-        </section>
-        <section class="card form-card">
-          <div class="section-title"><div><h3>Alerts</h3><p>Assert durable situations independently of Targets and Effects.</p></div><button class="secondary" data-action="add-alert" ${[form.alert, ...(form.alerts || [])].filter(Boolean).length >= 16 ? "disabled" : ""}>Add Alert</button></div>
-          ${[form.alert, ...(form.alerts || [])].filter(Boolean).map((alert, index) => this._renderAlertForm(alert, index)).join("") || `<div class="empty inline-empty">No Alerts configured.</div>`}
-        </section>
-        <section class="card form-card" data-edit-section="conditions">
-           <div class="section-title"><div><h3>When</h3><p>Conditions that make the intent active.</p></div>${selectInline("Condition matching", "conditionMode", form.conditionMode, [["all", "All conditions"], ["any", "Any condition"], ["none", "None match"], ["not", "Not first condition"]])}</div>
-          <div class="rows">${form.conditions.map((condition, index) => this._renderCondition(condition, index, "condition")).join("")}</div>
-          <button class="secondary" data-action="add-condition">Add Condition</button>
-           <details class="advanced"><summary>Timing</summary><div class="form-grid single">${inputField("Activate after", "after", form.after, "5m", "Optional dwell before first activation")}</div></details>
-        </section>
-        <section class="card form-card" data-edit-section="hold">
-           <div class="section-title"><div><h3>Keep</h3><p>Prevent flicker by retaining an active intent after the original condition stops.</p></div>${selectInline("Keep behavior", "holdMode", form.holdMode, [["none", "No hold"], ["after", "Keep for duration"], ["until_for", "Until condition stays true"], ["while_after", "While condition, then duration"]])}</div>
-          ${this._renderHold(form)}
-        </section>
-        <section class="card form-card" data-edit-section="targets">
-           <div class="section-title"><div><h3>Targets</h3><p>Desired target state. Add multiple targets for one authored Rule.</p></div><button class="secondary" data-action="add-intent">Add Target</button></div>
-          ${form.intents.map((intent, index) => this._renderIntent(intent, index)).join("")}
-        </section>
-         <details class="card form-card advanced"><summary>Advanced Effects</summary>
-          <div class="section-title"><div><h3>Effects</h3><p>Optional explicit side effects. Use sparingly; durable state belongs above.</p></div><button class="secondary" data-action="add-effect">Add Effect</button></div>
-          ${form.effects.length ? form.effects.map((effect, index) => this._renderEffect(effect, index)).join("") : `<div class="empty inline-empty">No side effects configured.</div>`}
-         </details>
-         <details class="card form-card advanced"><summary>Resolution</summary><div class="form-grid">${selectField("Authority", "authority", form.authority, [["sensor", "Sensor"], ["automation", "Automation"], ["user", "User"]])}${inputField("Confidence", "confidence", form.confidence, "0.8")}</div></details>
+        </details>
       </section>
     `;
+  }
+
+  _visualRuleSource() {
+    try {
+      return this._formEdited ? stringifyRule(this._selectedRuleForm) : this._selectedRuleContents;
+    } catch {
+      return null;
+    }
+  }
+
+  _syncEditorShortcuts(target, conditionIndex, intentIndex, fieldIndex) {
+    const root = target.closest("[data-form-root]");
+    if (!root) return;
+    const when = root.querySelector('[data-editor-shortcut="when"]');
+    if (when && conditionIndex === 0 && target.dataset.conditionField === "value") {
+      if (target === when) root.querySelector('[data-focus-key="condition-0-value"]').value = target.value;
+      else when.value = target.value;
+    }
+
+    const range = root.querySelector('[data-editor-shortcut="brightness"]');
+    if (!range || intentIndex !== 0 || fieldIndex !== nearestIndex(range, "fieldIndex") || target.dataset.intentFieldRow !== "value") return;
+    if (target === range) root.querySelector(`[data-focus-key="intent-0-field-${fieldIndex}-value"]`).value = range.value;
+    else {
+      const value = this._wholeBrightnessPercent(target.value);
+      range.closest(".editor-range").hidden = value === null;
+      if (value !== null) range.value = value;
+    }
+    range.setAttribute("aria-valuetext", `${range.value} percent`);
+    range.previousElementSibling.querySelector("output").textContent = `${range.value}%`;
+  }
+
+  _renderWhenShortcut(form) {
+    if (form.conditionMode !== "all" || form.conditions.length !== 1) return "";
+    const condition = form.conditions[0];
+    if (!condition.entity.startsWith("binary_sensor.") || condition.operator !== "is" || !["on", "off"].includes(condition.value)) return "";
+    const deviceClass = this._hass?.states?.[condition.entity]?.attributes?.device_class;
+    const motion = deviceClass === "motion" || (!deviceClass && /(?:^|_)motion(?:_|$)/.test(condition.entity.split(".")[1]));
+    return `<label class="field editor-control" data-edit-section="conditions" data-condition-index="0">
+      <span>When <small>${escapeHtml(this._friendlyName(condition.entity))}</small></span>
+      <select data-editor-shortcut="when" data-condition-field="value" data-focus-key="when-shortcut">
+        <option value="on" ${condition.value === "on" ? "selected" : ""}>${motion ? "Motion detected" : "On"}</option>
+        <option value="off" ${condition.value === "off" ? "selected" : ""}>${motion ? "No motion" : "Off"}</option>
+      </select>
+    </label>`;
+  }
+
+  _renderBrightnessShortcut(form) {
+    if (form.intents.length !== 1) return "";
+    const intent = form.intents[0];
+    if (!intent.target.startsWith("light.") || intent.fields.length > 2) return "";
+    const index = intent.fields.findIndex(field => field.name === "brightness_pct");
+    if (index < 0 || !intent.fields.every((field, fieldIndex) => field.operator === "value" && (
+      fieldIndex === index || (field.name === "state" && ["on", "true"].includes(field.value))
+    ))) return "";
+    const value = this._wholeBrightnessPercent(intent.fields[index].value);
+    if (value === null) return "";
+    return `<div class="editor-control editor-range" data-edit-section="targets" data-intent-index="0" data-field-index="${index}">
+      <div class="editor-range-head"><label for="editor-brightness">Set brightness</label><output for="editor-brightness" aria-hidden="true">${value}%</output></div>
+      <input id="editor-brightness" type="range" min="0" max="100" step="1" value="${value}" aria-valuetext="${value} percent" data-editor-shortcut="brightness" data-intent-field-row="value" data-focus-key="brightness-shortcut">
+    </div>`;
+  }
+
+  _wholeBrightnessPercent(raw) {
+    const value = Number(raw);
+    return /^(?:0|[1-9]\d*)(?:\.0+)?$/.test(raw.trim()) && value <= 100 ? value : null;
+  }
+
+  _renderConditionSettings(form, hasShortcut = false) {
+    return `<section class="form-card" ${hasShortcut ? "" : 'data-edit-section="conditions"'}>
+      <div class="section-title"><h3>${hasShortcut ? "Conditions" : "When"}</h3>${selectField("Condition matching", "conditionMode", form.conditionMode, [["all", "All conditions"], ["any", "Any condition"], ["none", "None match"], ["not", "Not first condition"]])}</div>
+      <div class="rows">${form.conditions.map((condition, index) => this._renderCondition(condition, index, "condition")).join("")}</div>
+      <button class="secondary" data-action="add-condition">Add Condition</button>
+    </section>`;
+  }
+
+  _renderTargetSettings(form, hasShortcut = false) {
+    return `<section class="form-card" ${hasShortcut ? "" : 'data-edit-section="targets"'}>
+      <div class="section-title"><h3>Targets</h3><button class="secondary" data-action="add-intent">Add Target</button></div>
+      ${form.intents.map((intent, index) => this._renderIntent(intent, index)).join("")}
+    </section>`;
   }
 
   _renderAlertForm(alert, alertIndex) {
@@ -1151,9 +1476,10 @@ class IntentionalPanel extends HTMLElement {
   }
 
   _renderCondition(condition, index, prefix) {
+    const friendlyName = this._friendlyName(condition.entity);
     return `
       <div class="row condition-row" data-${prefix}-index="${index}">
-        <label><span>Entity</span><input data-${prefix}-field="entity" data-focus-key="${prefix}-${index}-entity" value="${escapeHtml(condition.entity)}" list="entity-list" placeholder="binary_sensor.room_presence"></label>
+        <label><span>${friendlyName && friendlyName !== condition.entity ? escapeHtml(friendlyName) : "Entity"}</span><input data-${prefix}-field="entity" data-focus-key="${prefix}-${index}-entity" value="${escapeHtml(condition.entity)}" list="entity-list" placeholder="binary_sensor.room_presence"></label>
         <label><span>Operator</span>${operatorSelect(`data-${prefix}-field="operator" data-focus-key="${prefix}-${index}-operator"`, condition.operator)}</label>
         <label><span>Value</span><input data-${prefix}-field="value" data-focus-key="${prefix}-${index}-value" value="${escapeHtml(condition.value)}" placeholder="on"></label>
          <button class="icon secondary" data-action="remove-${prefix}" data-index="${index}" aria-label="Remove ${prefix}">×</button>
@@ -1170,15 +1496,16 @@ class IntentionalPanel extends HTMLElement {
   }
 
   _renderIntent(intent, index) {
+    const friendlyName = this._friendlyName(intent.target);
     return `
       <div class="subcard" data-intent-index="${index}">
         <div class="subcard-head">
-           <label class="target-field"><span>Target</span><input data-intent-field="target" data-focus-key="intent-${index}-target" value="${escapeHtml(intent.target)}" list="entity-list" placeholder="light.office"></label>
+           <label class="target-field"><span class="editor-target-name">${friendlyName && friendlyName !== intent.target ? escapeHtml(friendlyName) : "Target"}</span><input data-intent-field="target" data-focus-key="intent-${index}-target" value="${escapeHtml(intent.target)}" list="entity-list" placeholder="light.office"></label>
            <button class="icon secondary" data-action="remove-intent" data-index="${index}" aria-label="Remove target">×</button>
         </div>
         <div class="rows compact">${intent.fields.map((field, fieldIndex) => this._renderIntentField(field, index, fieldIndex)).join("")}</div>
         <button class="secondary small" data-action="add-intent-field" data-index="${index}">Add Field</button>
-        <details class="advanced"><summary>Application options</summary>
+        <details class="advanced" data-focus-key="intent-${index}-application"><summary>Application options</summary>
           <div class="form-grid">
             ${intentInputField("Assert transition", "transitionAssert", intent.transitionAssert, "2s", "Used when asserting an existing target", index)}
             ${intentInputField("Change transition", "transitionChange", intent.transitionChange, "5s", "Used for value changes", index)}
@@ -1222,9 +1549,12 @@ class IntentionalPanel extends HTMLElement {
     return `
       <section class="card editor">
         ${this._renderEditBack()}
-        <div class="card-header"><div><h2>Rule YAML</h2><p>Advanced escape hatch for fields the visual editor does not expose yet.</p></div><div class="actions"><button class="secondary small" data-action="show-visual-rule">Visual Editor</button><button class="secondary small" data-action="show-document">Document YAML</button></div></div>
-        ${this._visualModeError ? `<div class="warning-box">${escapeHtml(this._visualModeError)} Edit this rule as YAML to avoid losing unsupported fields.</div>` : ""}
-        <textarea class="yaml-editor" data-focus-key="rule-yaml" spellcheck="false">${escapeHtml(this._selectedRuleContents)}</textarea>
+        <div class="card-header">
+          <h2 id="rule-yaml-heading">Rule YAML</h2>
+          <div class="actions"><button class="secondary small" data-action="show-visual-rule">Guided editor</button><button class="secondary small" data-action="show-document">Document YAML</button></div>
+        </div>
+        ${this._visualModeError ? `<div class="warning-box">${escapeHtml(this._visualModeError)}</div>` : ""}
+        <textarea class="yaml-editor" aria-labelledby="rule-yaml-heading" data-focus-key="rule-yaml" spellcheck="false">${escapeHtml(this._selectedRuleContents)}</textarea>
       </section>
     `;
   }
@@ -1233,33 +1563,46 @@ class IntentionalPanel extends HTMLElement {
     return `
       <section class="card editor">
         ${this._renderEditBack()}
-        <div class="card-header"><div><h2>Document YAML</h2><p>Bulk edit the complete storage document. Validate before saving.</p></div><button class="secondary small" data-action="new-rule">Back to Visual</button></div>
-        <textarea class="yaml-editor" data-focus-key="document-yaml" spellcheck="false">${escapeHtml(this._contents)}</textarea>
+        <h2 id="document-yaml-heading">Document YAML</h2>
+        <textarea class="yaml-editor" aria-labelledby="document-yaml-heading" data-focus-key="document-yaml" spellcheck="false">${escapeHtml(this._contents)}</textarea>
       </section>
     `;
   }
 
   _renderEditBack() {
     const destination = this._selectedRuleId && this._selectedRuleId !== "__new__" ? "detail" : "overview";
-    return `<div class="edit-back"><button class="secondary" data-action="leave-edit" data-destination="${destination}">Back to ${destination}</button>${this._dirty ? `<span>Draft preserved</span>` : ""}</div>`;
+    return `<div class="edit-back"><button class="secondary" data-action="leave-edit" data-destination="${destination}">${destination === "detail" ? "Back to rule" : "All rules"}</button></div>`;
   }
 
   _renderValidation() {
     if (!this._validation) return `<div class="muted">Validation runs automatically after edits.</div>`;
-    if (!this._validation.valid) return `<div class="error-box">${(this._validation.errors || []).map(escapeHtml).join("<br>")}</div>`;
+    if (!this._validation.valid) return `<div role="alert" class="error-box">${(this._validation.errors || []).map(escapeHtml).join("<br>")}</div>`;
     const warnings = this._validation.warnings || [];
     return `
-      <div class="ok">Valid. ${this._validation.rule_count} rule(s).</div>
       ${warnings.length ? `<div class="warning-box"><strong>${warnings.length} warning(s)</strong>${warnings.map((warning) => `<p>${escapeHtml(warning.rule_id || "rule")}: ${escapeHtml(warning.message || warning.code)}</p>`).join("")}</div>` : ""}
     `;
   }
 
   _renderPreview() {
-    if (!this._preview) return `<div class="muted">Review Changes evaluates consequences without applying services. Dry-run evaluates desired targets without applying services.</div>`;
+    if (!this._preview) return "";
     const summary = summarizePreview(this._preview);
-    const facts = [`${summary.changing} changing`, `${summary.unchanged} already aligned`, `${summary.effects} effect${summary.effects === 1 ? "" : "s"}`];
+    const facts = [`${summary.unchanged} already aligned`, `${summary.effects} effect${summary.effects === 1 ? "" : "s"}`];
     if (summary.withdrawals != null) facts.push(`${summary.withdrawals} withdrawal${summary.withdrawals === 1 ? "" : "s"}`);
-    return `<div class="consequences"><strong>${summary.headline}</strong><p>${facts.join(" · ")}</p>${summary.errors.length ? `<div role="alert" class="error-box">${summary.errors.map(escapeHtml).join("<br>")}</div>` : ""}</div><details><summary>Raw preview JSON</summary><pre>${escapeHtml(JSON.stringify(this._preview, null, 2))}</pre></details>`;
+    const rows = (this._preview.preview || []).map(item => {
+      const changes = Object.entries(item.changes || {}).filter(([, change]) => change?.changed === true);
+      if (!changes.length) return "";
+      const fields = changes.map(([key, change]) => {
+        const name = change.field || key;
+        const label = name === "brightness_pct" ? "Brightness" : name.replaceAll("_", " ");
+        const value = input => input == null ? "Unknown" : formatValue(input) + (name === "brightness_pct" ? "%" : "");
+        return `<div><dt>${escapeHtml(label)}</dt><dd>${escapeHtml(value(change.from))} → ${escapeHtml(value(change.to))}</dd></div>`;
+      }).join("");
+      return `<section><h3>${escapeHtml(this._friendlyName(item.target))}</h3><dl class="detail-values">${fields}</dl></section>`;
+    }).join("");
+    return `<div class="consequences"><h2>${escapeHtml(summary.headline)}</h2>
+      ${summary.errors.length ? `<div role="alert" class="error-box">${summary.errors.map(escapeHtml).join("<br>")}</div>` : ""}
+      ${rows}<p>${facts.join(" · ")}</p></div>
+      <details data-key="preview"><summary>Technical details</summary><pre>${escapeHtml(JSON.stringify(this._preview, null, 2))}</pre></details>`;
   }
 
   _renderSimulation() {
@@ -1292,37 +1635,75 @@ class IntentionalPanel extends HTMLElement {
     </section>`;
   }
 
+  _renderDraft(preserveEditor) {
+    const validation = this._validation;
+    return `<section class="draft">
+      <div data-editor-region>${preserveEditor ? "" : this._renderEditor()}</div>
+      <div data-live-region="validation">${validation && !validation.valid ? this._renderValidation() : ""}</div>
+      <details class="inspector" data-live-region="inspector" data-key="inspector">
+        <summary>Simulation and history</summary>
+        ${this._renderSimulation()}<h2>History</h2>
+        ${this._historyError ? `<p role="alert">History unavailable: ${escapeHtml(this._historyError)}</p>` : this._renderHistory()}
+      </details>
+      <nav class="publish-bar" data-live-region="publish" aria-label="Draft workflow">
+        <button data-action="review" ${this._busy || !this._dirty ? "disabled" : ""}>Review changes</button>
+      </nav>
+    </section>`;
+  }
+
+  _renderReview() {
+    const candidate = this._candidateContents();
+    const ready = this._dirty && this._stage === "Reviewed" && this._reviewedFingerprint === candidateFingerprint(candidate);
+    return `<section class="review card">
+      <button class="secondary back" data-action="resume-edit" ${this._busy ? "disabled" : ""}>Back to editing</button>
+      <h1>Review changes</h1>
+      ${this._validation?.valid && !this._validation.warnings?.length ? "" : this._renderValidation()}
+      ${this._renderPreview()}
+      <details data-key="changes"><summary>Compare YAML</summary>
+        ${renderSourceChanges(this._document?.contents || "", candidate)}
+      </details>
+      <div class="detail-actions"><button data-action="save" ${this._busy || !ready || !this._preview || this._preview.errors?.length ? "disabled" : ""}>Apply changes</button></div>
+    </section>`;
+  }
+
+  _renderWorkspace(preserveEditor) {
+    if (this._workspace === "alert") return this._renderAlertWorkspace();
+    if (this._workspace === "policy") return this._renderPolicyWorkspace();
+    if (this._screen === "overview") return this._renderOverview();
+    if (this._screen === "detail") return this._renderRuleDetail();
+    if (this._screen === "review") return this._renderReview();
+    return this._renderDraft(preserveEditor);
+  }
+
   _render({ replaceEditor = false } = {}) {
     if (!this.shadowRoot) return;
     const viewKey = [this._workspace, this._screen, this._editorMode, this._selectedRuleId, this._selectedAlertId].join("|");
     const sameView = viewKey === this._renderedViewKey;
     const viewState = sameView ? captureViewState(this.shadowRoot) : null;
     const preserveEditor = sameView && !replaceEditor && this._workspace === "intent" && this._screen === "edit" && Boolean(this.shadowRoot.querySelector("[data-editor-region]"));
-    this._renderRuleViewModels = buildRuleViewModels(this._uniqueRules(), this._world || {}, this._hass?.states || {});
     const version = this._health?.version ? `v${this._health.version}` : "";
     const generation = this._document?.generation ? this._document.generation.slice(0, 12) : "not loaded";
     const html = `
       <style>${styles}</style>
          <main class="${this._narrow ? "narrow" : ""}" aria-busy="${this._busy || this._alertsBusy || this._policyBusy}">
-         <div data-live-region="header"><header>
-           <div><h1>Intentional</h1><p>${escapeHtml(version)} · generation ${escapeHtml(generation)}</p></div>
-           <div class="actions"><button class="secondary" data-action="reload" ${this._busy ? "disabled" : ""}>Reload</button></div>
-          </header>
-          <nav class="workspace-tabs" aria-label="Intentional workspaces">
-            <button class="${this._workspace === "intent" ? "selected" : ""}" data-action="switch-workspace" data-workspace="intent" ${this._workspace === "intent" ? 'aria-current="page"' : ""}>Intent</button>
-            <button class="${this._workspace === "alert" ? "selected" : ""}" data-action="switch-workspace" data-workspace="alert" ${this._workspace === "alert" ? 'aria-current="page"' : ""}>Alert</button>
-            <button class="${this._workspace === "policy" ? "selected" : ""}" data-action="switch-workspace" data-workspace="policy" ${this._workspace === "policy" ? 'aria-current="page"' : ""}>Alerting Policy</button>
-          </nav>
+         <div data-live-region="header">
+          ${this._workspace === "intent" && this._screen !== "overview" ? "" : `
+            <header><h1>Intentional</h1><button class="secondary" data-action="reload" ${this._busy ? "disabled" : ""}>Reload</button></header>
+            <nav class="workspace-tabs" aria-label="Intentional workspaces">
+              ${[["intent", "Rules"], ["alert", "Alerts"], ["policy", "Alert policy"]].map(([key, label]) => `<button data-action="switch-workspace" data-workspace="${key}" ${this._workspace === key ? 'class="selected" aria-current="page"' : ""}>${label}</button>`).join("")}
+            </nav>`}
           <div class="sr-status" aria-live="polite">${escapeHtml(this._workspace === "policy" ? this._policyStage : this._stage)}${this._busy || this._alertsBusy || this._policyBusy ? ", loading" : ""}</div>${this._workspace === "intent" && this._error ? `<div class="banner" role="alert">${escapeHtml(this._error)}</div>` : ""}
-          </div><datalist id="entity-list">${preserveEditor ? "" : this._entityOptions()}</datalist>
-          ${this._workspace === "alert" ? this._renderAlertWorkspace() : this._workspace === "policy" ? this._renderPolicyWorkspace() : this._screen === "overview" ? this._renderOverview() : this._screen === "detail" ? `<section class="two-pane"><aside class="card rules">${this._renderRules()}</aside>${this._renderRuleDetail()}</section>` : `<section class="two-pane edit-layout"><aside class="card rules" data-live-region="sidebar">${this._renderRules()}</aside><div><div data-editor-region>${preserveEditor ? "" : this._renderEditor()}</div><details class="card inspector" data-live-region="inspector"><summary>Checks, preview, simulation &amp; history</summary><h2>Validation</h2>${this._renderValidation()}<h2>Preview</h2>${this._renderPreview()}<h2>Simulation</h2>${this._renderSimulation()}<h2>History</h2>${this._historyError ? `<p role="alert">History unavailable: ${escapeHtml(this._historyError)}</p>` : this._renderHistory()}</details></div></section>`}
-          ${this._workspace === "intent" && this._screen === "edit" ? `<nav class="publish-bar" data-live-region="publish" aria-label="Draft workflow"><span>${escapeHtml(this._stage)}${this._dirty ? " · Unsaved changes" : ""}</span><button class="secondary" data-action="validate" ${this._busy ? "disabled" : ""}>Check</button><button class="secondary" data-action="review" ${this._busy || this._stage === "Draft" ? "disabled" : ""}>Review Changes</button><button data-action="save" ${this._busy || !this._dirty || this._stage !== "Reviewed" || this._reviewedFingerprint !== candidateFingerprint(this._candidateContents()) ? "disabled" : ""}>Publish</button></nav>` : ""}
+          ${this._workspace === "intent" && this._dirty && ["overview", "detail"].includes(this._screen) ? `<div class="draft-notice">Unsaved changes <button class="secondary" data-action="continue-draft">Continue editing</button></div>` : ""}
+          </div>
+          ${this._workspace === "intent" && this._screen === "edit" ? `<datalist id="entity-list">${preserveEditor ? "" : this._entityOptions()}</datalist>` : ""}
+          ${this._renderWorkspace(preserveEditor)}
+          ${this._workspace === "intent" && this._screen === "overview" ? `<details class="about" data-key="about"><summary>Panel information</summary><p>${escapeHtml(version)} · generation ${escapeHtml(generation)}</p></details>` : ""}
        </main>
     `;
     if (preserveEditor) {
       const template = this.ownerDocument.createElement("template");
       template.innerHTML = html;
-      for (const region of ["header", "sidebar", "inspector", "publish"]) {
+      for (const region of ["header", "validation", "inspector", "publish"]) {
         const selector = `[data-live-region="${region}"]`;
         reconcileDom(this.shadowRoot.querySelector(selector), template.content.querySelector(selector));
       }
@@ -1335,9 +1716,18 @@ class IntentionalPanel extends HTMLElement {
     } else {
       this.shadowRoot.innerHTML = html;
     }
+    const navigate = !sameView && this._renderedViewKey && this._workspace === "intent";
     this._renderedViewKey = viewKey;
     this._bindEvents(preserveEditor);
     restoreViewState(this.shadowRoot, viewState);
+    if (navigate) {
+      const title = this.shadowRoot.querySelector("h1, h2");
+      if (title) {
+        title.tabIndex = -1;
+        title.focus({ preventScroll: true });
+        this.shadowRoot.querySelector("main").scrollIntoView({ block: "start" });
+      }
+    }
   }
 
   _bindEvents(preserveEditor = false) {
@@ -1413,8 +1803,18 @@ class IntentionalPanel extends HTMLElement {
     if (alert && target.dataset.field && alertFields[target.dataset.field]) alert[alertFields[target.dataset.field]] = target.value;
     const escalationIndex = nearestIndex(target, "alertEscalationIndex");
     if (alert && target.dataset.alertEscalationField && escalationIndex >= 0) alert.escalations[escalationIndex][target.dataset.alertEscalationField] = target.value;
+    this._syncEditorShortcuts(target, conditionIndex, intentIndex, fieldIndex);
+    const source = this.shadowRoot.querySelector("[data-rule-source]");
+    if (source) {
+      const yaml = this._visualRuleSource();
+      source.textContent = yaml ?? "Fix the draft fields to see its YAML.";
+      this.shadowRoot.querySelector('[data-form-root] [data-action="show-yaml-rule"]').disabled = yaml === null;
+    }
     this._markDirty();
-    if (event.type === "change" && ["holdMode", "alertMode"].includes(target.dataset.field)) this._render({ replaceEditor: true });
+    if (event.type === "change" && !target.dataset.editorShortcut && (
+      ["conditionMode", "holdMode", "alertMode"].includes(target.dataset.field) || target.dataset.conditionField ||
+      target.dataset.holdField === "entity" || target.dataset.intentField === "target" || target.dataset.intentFieldRow
+    )) this._render({ replaceEditor: true });
   }
 
   _markDirty() {
@@ -1427,6 +1827,8 @@ class IntentionalPanel extends HTMLElement {
     this._stage = "Draft";
     this._reviewedFingerprint = "";
     this._queueValidate();
+    const review = this.shadowRoot.querySelector('[data-action="review"]');
+    if (review) review.disabled = this._busy;
     const save = this.shadowRoot.querySelector('[data-action="save"]');
     if (save) save.disabled = true;
   }
@@ -1447,7 +1849,10 @@ class IntentionalPanel extends HTMLElement {
       this._selectRule(button.dataset.ruleId);
       return;
     }
-    if (action === "open-alert-detail") this._loadAlertDetail(button.dataset.instanceId);
+    if (action === "open-alert-detail") {
+      this._workspace = "alert";
+      this._loadAlertDetail(button.dataset.instanceId);
+    }
     if (action === "back-alerts") { this._selectedAlertId = ""; this._alertDetail = null; this._alertDetailError = ""; this._render(); }
     if (action === "reload-alert-detail") this._loadAlertDetail(this._selectedAlertId);
     if (["acknowledge-alert", "revoke-acknowledgment", "silence-alert"].includes(action)) this._mutateAlert(action);
@@ -1471,6 +1876,13 @@ class IntentionalPanel extends HTMLElement {
     if (action === "save") this._save();
     if (action === "validate") this._validate();
     if (action === "review") this._review();
+    if (action === "resume-edit") {
+      this._screen = "edit";
+      this._preview = null;
+      this._reviewedFingerprint = "";
+      this._stage = "Draft";
+      this._render();
+    }
     if (action === "simulate") this._simulate();
     if (action === "migration-discover") this._discoverMigrations();
     if (action === "migration-propose") this._proposeMigration();
@@ -1480,7 +1892,12 @@ class IntentionalPanel extends HTMLElement {
     if (action === "show-document") this._showDocument();
     if (action === "show-yaml-rule") this._showYamlRule();
     if (action === "show-visual-rule") this._showVisualRule();
-    if (action === "leave-edit" && (!this._dirty || confirm("Leave the editor? Your unsaved draft will be preserved."))) { this._screen = button.dataset.destination; this._render(); }
+    if (action === "leave-edit" && (!this._dirty || confirm("Leave the editor? Your unsaved draft will be preserved."))) {
+      this._screen = button.dataset.destination;
+      this._error = "";
+      this._render();
+    }
+    if (action === "continue-draft") { this._screen = "edit"; this._render(); }
     if (action === "back") { this._screen = "overview"; this._render(); }
     if (action === "edit-rule") { this._screen = "edit"; this._render(); this._queueValidate(); }
     if (action === "add-condition") this._mutateForm((form) => form.conditions.push({ entity: "", operator: "is", value: "on" }));
@@ -2256,10 +2673,6 @@ function selectField(label, field, value, options) {
   return `<label class="field"><span>${escapeHtml(label)}</span><select data-field="${field}" data-focus-key="field-${field}" name="${field}">${options.map(([optionValue, text]) => `<option value="${optionValue}" ${String(value) === optionValue ? "selected" : ""}>${escapeHtml(text)}</option>`).join("")}</select></label>`;
 }
 
-function selectInline(label, field, value, options) {
-  return `<label class="inline-select"><span>${escapeHtml(label)}</span><select data-field="${field}">${options.map(([optionValue, text]) => `<option value="${optionValue}" ${String(value) === optionValue ? "selected" : ""}>${escapeHtml(text)}</option>`).join("")}</select></label>`;
-}
-
 function operatorSelect(attribute, selected) {
   const operators = ["is", "is_not", "lt", "lte", "gt", "gte", "in", "not_in", "contains", "exists"];
   return `<select ${attribute}>${operators.map((op) => `<option value="${op}" ${op === selected ? "selected" : ""}>${op}</option>`).join("")}</select>`;
@@ -2454,6 +2867,23 @@ function buildRuleViewModels(rules, world, states) {
   });
 }
 
+function deviceIcon(entity) {
+  const path = entity?.startsWith("light.") ? "M9 18h6m-5 3h4M9 15c0-3-4-3-4-7a7 7 0 0 1 14 0c0 4-4 4-4 7Z"
+    : entity?.startsWith("camera.") ? "M3 6h12v12H3zM15 10l6-3v10l-6-3"
+    : "M3 6h4m4 0h10M3 18h10m4 0h4M7 4h4v4H7zM13 16h4v4h-4z";
+  return `<span aria-hidden="true" class="device-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="${path}"/></svg></span>`;
+}
+
+function renderSourceChanges(before, after) {
+  const left = before.split("\n"), right = after.split("\n");
+  let start = 0, end = 0;
+  while (start < left.length && left[start] === right[start]) start++;
+  if (start === left.length && start === right.length) return "<p>No source changes</p>";
+  while (end < Math.min(left.length, right.length) - start && left.at(-1 - end) === right.at(-1 - end)) end++;
+  const block = lines => escapeHtml(lines.slice(start, lines.length - end).join("\n"));
+  return `<h3>Before</h3><pre>${block(left)}</pre><h3>After</h3><pre>${block(right)}</pre>`;
+}
+
 function summarizePreview(result) {
   const targets = result?.preview || result?.targets || [];
   const nowChanges = targets.filter((item) => Object.values(item.changes || {}).some((change) => change?.changed === true));
@@ -2481,7 +2911,9 @@ function summarizePreview(result) {
 
 function hasProjectionIssue(projection) {
   const reconciliation = projection?.reconciliation || {};
-  return projection?.plan_match === "mismatch" || Boolean(projection?.policy_denial || projection?.retry || projection?.drift || projection?.manual_override || reconciliation.policy_denial || reconciliation.retry || reconciliation.drift || reconciliation.manual_override);
+  return projection?.plan_match === "mismatch"
+    || (projection?.desired != null && (projection.plan_match !== "match" || ["unknown", "unavailable"].includes(projection.actual?.state)))
+    || Boolean(projection?.policy_denial || projection?.retry || projection?.drift || projection?.manual_override || reconciliation.policy_denial || reconciliation.retry || reconciliation.drift || reconciliation.manual_override);
 }
 
 function hasProjectionIssueForRule(projection, ruleId, status) {
@@ -2594,10 +3026,16 @@ function reconcileDom(current, next) {
     return;
   }
   if (current.nodeType === 1) {
+    // Respect manual disclosure choices across live updates until the filter context changes.
+    const disclosure = current.tagName === "DETAILS";
+    if (disclosure && next.hasAttribute("data-expanded") && current.dataset.expanded !== next.dataset.expanded) current.open = next.open;
     for (const attr of [...current.attributes]) {
       if (!next.hasAttribute(attr.name) && !(current.tagName === "DETAILS" && attr.name === "open")) current.removeAttribute(attr.name);
     }
-    for (const attr of next.attributes) if (current.getAttribute(attr.name) !== attr.value) current.setAttribute(attr.name, attr.value);
+    for (const attr of next.attributes) {
+      if (disclosure && attr.name === "open") continue;
+      if (current.getAttribute(attr.name) !== attr.value) current.setAttribute(attr.name, attr.value);
+    }
     if (["INPUT", "TEXTAREA"].includes(current.tagName)) {
       if (current.getRootNode().activeElement !== current && current.value !== next.value) current.value = next.value;
       return;
@@ -2626,11 +3064,10 @@ function captureViewState(root) {
   }
   const page = root?.host?.ownerDocument?.scrollingElement;
   if (page && !ancestors.some(item => item.node === page)) ancestors.push({ node: page, top: page.scrollTop, left: page.scrollLeft });
-  return { path, start: active?.selectionStart, end: active?.selectionEnd, direction: active?.selectionDirection, scrollTop: active?.scrollTop, scrollLeft: active?.scrollLeft, height: active?.style?.height, ancestors, pageScroll: root?.querySelector("main")?.scrollTop || 0, open: [...(root?.querySelectorAll("details[open]") || [])].map((item) => item.dataset.focusKey || [...root.querySelectorAll("details")].indexOf(item)) };
+  return { path, start: active?.selectionStart, end: active?.selectionEnd, direction: active?.selectionDirection, scrollTop: active?.scrollTop, scrollLeft: active?.scrollLeft, height: active?.style?.height, ancestors, pageScroll: root?.querySelector("main")?.scrollTop || 0 };
 }
 function restoreViewState(root, state) {
   if (!state) return;
-  (state.open || []).forEach((key) => (typeof key === "number" ? root.querySelectorAll("details")[key] : root.querySelector(`[data-focus-key="${selectorEscape(key)}"]`))?.setAttribute("open", ""));
   const active = state.path && root.querySelector(state.path);
   if (active) {
     if (active !== root.activeElement) active.focus({ preventScroll: true });
@@ -2647,8 +3084,13 @@ function selectorEscape(value) { return globalThis.CSS?.escape ? globalThis.CSS.
 
 const styles = `
   :host { display: block; overflow-anchor: none; color: var(--primary-text-color); background: var(--primary-background-color); }
-  main { padding: 24px; box-sizing: border-box; min-height: 100vh; }
-  header { display: flex; justify-content: space-between; align-items: flex-start; gap: 16px; margin-bottom: 18px; }
+  *, *::before, *::after { box-sizing: border-box; }
+  main { padding: 24px; min-height: 100%; line-height: 1.45; overflow-wrap: anywhere; --ink-accent: color-mix(in srgb, var(--primary-color) 65%, var(--primary-text-color)); }
+  header, .workspace-tabs { max-width: 920px; margin-inline: auto; }
+  button, input, select, textarea { max-width: 100%; min-height: 44px; scroll-margin-block: 12px 90px; }
+  button:not(:disabled):hover, summary:hover { filter: brightness(.9); }
+  h1:focus, h2:focus { outline: none; }
+  header { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 6px; flex-wrap: wrap; }
   h1, h2, h3 { margin: 0; font-weight: 600; }
   h1 { font-size: 28px; } h2 { font-size: 18px; } h3 { font-size: 16px; }
   p { color: var(--secondary-text-color); margin: 6px 0 0; }
@@ -2661,18 +3103,17 @@ const styles = `
   button.small { padding: 6px 10px; font-size: 13px; }
   button.icon { min-width: 38px; padding: 8px 10px; font-size: 18px; }
   .actions, .mode-switch { display: flex; gap: 8px; flex-wrap: wrap; }
-  .workspace-tabs { display: flex; gap: 6px; margin: 0 0 22px; border-bottom: 1px solid var(--divider-color); overflow-x: auto; }
+  .workspace-tabs { display: flex; gap: 6px; margin: 0 auto 16px; border-bottom: 1px solid var(--divider-color); overflow-x: auto; }
   .workspace-tabs button { flex: 0 0 auto; border-radius: 10px 10px 0 0; background: transparent; color: var(--secondary-text-color); }
-  .workspace-tabs button.selected { color: var(--primary-color); box-shadow: inset 0 -3px var(--primary-color); }
+  .workspace-tabs button.selected { color: var(--ink-accent); box-shadow: inset 0 -3px var(--primary-color); }
   .two-pane { display: grid; grid-template-columns: minmax(260px, 340px) minmax(0, 1fr); gap: 16px; align-items: start; }
-  .narrow .two-pane { grid-template-columns: 1fr; } .narrow header { flex-direction: column; }
-  .card { background: var(--card-background-color); border-radius: 16px; box-shadow: var(--ha-card-box-shadow, 0 2px 8px rgba(0,0,0,.15)); padding: 16px; }
+  .narrow .two-pane { grid-template-columns: 1fr; }
+  .card { background: var(--card-background-color); border-radius: 16px; border: 1px solid var(--divider-color); padding: 16px; }
   .card-header, .section-title, .hero-row, .subcard-head, .history-item { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
-  .rules, .inspector, .editor-stack { display: flex; flex-direction: column; gap: 12px; }
+  .editor-stack { display: flex; flex-direction: column; gap: 12px; }
   .rule { text-align: left; background: var(--secondary-background-color); color: var(--primary-text-color); display: flex; flex-direction: column; gap: 3px; }
   .rule.selected { outline: 2px solid var(--primary-color); background: color-mix(in srgb, var(--primary-color) 12%, var(--secondary-background-color)); }
   .rule-title { font-weight: 600; } .rule-meta, .rule-reason, .muted, .empty, small { color: var(--secondary-text-color); font-size: 13px; }
-  .hero-card { border-top: 4px solid var(--primary-color); }
   .eyebrow { color: var(--primary-color); font-size: 12px; text-transform: uppercase; letter-spacing: .08em; font-weight: 700; }
   .form-card { display: flex; flex-direction: column; gap: 14px; }
   .form-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; } .form-grid.single { grid-template-columns: 1fr; }
@@ -2682,27 +3123,23 @@ const styles = `
   textarea.yaml-editor { min-height: 70vh; resize: vertical; font: 13px/1.45 ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
   .small-textarea { min-height: 76px; resize: vertical; } .mono, pre { font: 12px/1.45 ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
   .rows { display: flex; flex-direction: column; gap: 8px; } .rows.compact { margin: 12px 0; }
-  .row { display: grid; grid-template-columns: minmax(190px, 1.4fr) minmax(120px, .8fr) minmax(120px, 1fr) auto; gap: 8px; align-items: end; }
+  .row { display: grid; grid-template-columns: minmax(0, 1.3fr) minmax(0, 1fr) minmax(0, 1fr) auto; gap: 8px; align-items: end; }
   .subcard { border: 1px solid var(--divider-color); border-radius: 14px; padding: 12px; background: color-mix(in srgb, var(--secondary-background-color) 50%, transparent); margin-bottom: 10px; }
   .target-field { flex: 1; } .advanced { margin-top: 10px; } .advanced summary { cursor: pointer; color: var(--primary-color); }
   pre { max-height: 280px; overflow: auto; background: var(--secondary-background-color); border-radius: 12px; padding: 12px; }
-  .banner, .error-box { background: var(--error-color); color: white; border-radius: 12px; padding: 12px; }
+  .banner, .error-box { background: color-mix(in srgb, var(--error-color, #c62828) 14%, var(--card-background-color)); color: var(--primary-text-color); border-radius: 12px; padding: 12px; }
   .ok { background: color-mix(in srgb, var(--success-color, #43a047) 18%, transparent); border-radius: 12px; padding: 12px; }
   .warning-box { background: color-mix(in srgb, var(--warning-color, #ffa000) 18%, transparent); border-radius: 12px; padding: 12px; }
   .warning-box p { margin: 8px 0 0; color: var(--primary-text-color); }
   .history-item { padding: 10px 0; border-bottom: 1px solid var(--divider-color); }
   .history-item span { display: block; color: var(--secondary-text-color); font-size: 12px; }
   .empty-state { min-height: 320px; display: grid; place-content: center; text-align: center; }
-  .overview { max-width: 920px; margin: auto; } .ledger-head { border-left: 5px solid var(--success-color, #43a047); padding: 8px 18px; margin-bottom: 22px; }
-  .ledger-head.loading { border-left-color: var(--primary-color); }
-  .ledger-head.needs-attention { border-left-color: var(--warning-color, #ffa000); }
+  .overview { max-width: 920px; margin: auto; } .ledger-head { padding: 12px 16px; border-radius: 10px; margin-bottom: 18px; background: var(--card-background-color); }
   .loading-placeholder { padding: 24px; border-radius: 12px; margin-bottom: 18px; background: var(--secondary-background-color); color: var(--secondary-text-color); }
   .workspace { max-width: 1000px; margin: auto; display: flex; flex-direction: column; gap: 14px; }
-  .alert-head { border-left-color: var(--warning-color, #ffa000); }
-  .policy-head { border-left-color: var(--primary-color); }
   .alert-ledger { display: flex; flex-direction: column; gap: 10px; }
-  .alert-row { background: var(--card-background-color); border-radius: 14px; border-left: 5px solid var(--divider-color); box-shadow: var(--ha-card-box-shadow, 0 2px 8px rgba(0,0,0,.15)); padding: 16px; }
-  .alert-row.firing { border-left-color: var(--error-color); } .alert-row.pending { border-left-color: var(--warning-color, #ffa000); }
+  .alert-row { background: var(--card-background-color); border-radius: 14px; border: 1px solid var(--divider-color); padding: 16px; }
+  .alert-row.firing { border-color: var(--error-color); } .alert-row.pending { border-color: var(--warning-color, #ffa000); }
   .alert-row.stale { outline: 2px dashed var(--warning-color, #ffa000); outline-offset: -2px; }
   .alert-row-head, .alert-badges, .alert-meta, .policy-labels { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
   .alert-badges, .alert-meta, .policy-labels { justify-content: flex-start; }
@@ -2719,22 +3156,83 @@ const styles = `
   .detail-values { margin: 10px 0 0; } .detail-values div { display: flex; justify-content: space-between; gap: 12px; padding: 5px 0; } .detail-values dt { color: var(--secondary-text-color); } .detail-values dd { margin: 0; text-align: right; }
   .audit-list { margin: 10px 0 0; padding-left: 22px; } .audit-list li { padding: 5px 0; } .audit-list span { display: block; color: var(--secondary-text-color); font-size: 12px; }
   .simulation-results > section { padding: 12px 0; border-top: 1px solid var(--divider-color); }
-  .ledger { display: grid; gap: 22px; } .ledger-section h2 { display: flex; gap: 8px; align-items: center; margin-bottom: 8px; } .ledger-section h2 span { font-size: 12px; color: var(--secondary-text-color); }
-  .ledger-section .rule { width: 100%; margin-bottom: 7px; border-left: 4px solid var(--divider-color); } .ledger-section[data-key="attention"] .rule { border-left-color: var(--warning-color, #ffa000); }
-  .ledger-section[data-key="active"] .rule { border-left-color: var(--primary-color); }
-  .rule-reason { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
-  .rule-filters { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 16px; } .rule-filters label { flex: 1; min-width: 110px; font-size: 12px; color: var(--secondary-text-color); }
-  .rule-filters label:first-child { flex-basis: 100%; }
-  .phase { font-size: 12px; color: var(--primary-color); } .create { margin-top: 28px; } summary { min-height: 44px; display: flex; align-items: center; cursor: pointer; }
-  .detail { max-width: 860px; } .detail > section { padding: 18px 0; border-top: 1px solid var(--divider-color); } .summary { font-size: 18px; line-height: 1.5; margin-bottom: 22px; }
-  .target-line { display: flex; justify-content: space-between; gap: 20px; padding: 12px 0; } .target-line small, .target-line span { display: block; } .aligned { color: var(--success-color, #43a047); } .attention { color: var(--warning-color, #b26a00); }
-  .target-explanation { padding: 14px; margin: 12px 0; border: 1px solid var(--divider-color); border-radius: 12px; }
+  .ledger { display: grid; gap: 12px; }
+  .ledger-section { background: var(--card-background-color); padding-inline: 16px; border: 1px solid var(--divider-color); border-radius: 12px; min-width: 0; }
+  .ledger-section .rule { width: 100%; padding: 14px 6px; background: transparent; border-radius: 0; }
+  .ledger-section .rule + .rule, .ledger-section summary + .rule { border-top: 1px solid var(--divider-color); }
+  .ledger-section .rule:hover, .ledger-section .rule.selected { background: var(--secondary-background-color); }
+  .ledger-section summary { color: var(--primary-text-color); }
+  .ledger-section summary span { margin-left: 10px; font-size: .9rem; color: var(--secondary-text-color); }
+  .rule-reason { font-size: 1rem; }
+  .rule-filters { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 10px; }
+  .rule-filters label { flex: 1; min-width: min(182px, 100%); font-size: .875rem; color: var(--secondary-text-color); }
+  .rule-filters input, .rule-filters select { display: block; font-size: 1rem; margin-top: 4px; }
+  .rule-filter-details { padding-top: 22px; }
+  .rule-filter-details[open] { flex: 1 1 100%; padding-top: 0; }
+  .rule-filter-details[open] label { display: inline-block; width: min(100%, 300px); margin: 0 8px 8px 0; }
+  .create { margin-top: 16px; }
   .evidence-list { list-style: none; padding: 0; } .evidence-list li { padding: 10px 0; } .evidence-list span { display: block; color: var(--secondary-text-color); margin-top: 4px; }
   [data-edit-section] { scroll-margin-top: 16px; } .detail-values dd { overflow-wrap: anywhere; }
-  .sticky-top { display: none; } .publish-bar { position: sticky; bottom: 0; z-index: 3; margin-top: 16px; padding: 10px; display: flex; justify-content: flex-end; align-items: center; gap: 8px; background: var(--card-background-color); border-top: 1px solid var(--divider-color); }
-  .edit-back { display: none; }
-  .inline-select { display: flex; flex-direction: column; gap: 3px; } .inline-select span, .sr-status { font-size: 12px; color: var(--secondary-text-color); } .sr-status { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
-  @media (max-width: 700px) { main { padding: 10px; padding-bottom: 72px; } .two-pane, .form-grid, .row, .detail-grid { grid-template-columns: 1fr; } .two-pane > .rules { display: none; } .card-header, .section-title, .hero-row, header, .target-line, .alert-row-head { flex-direction: column; align-items: stretch; } .sticky-top, .edit-back { position: sticky; top: 0; z-index: 2; display: flex; align-items: center; gap: 10px; padding: 8px; background: var(--card-background-color); } .edit-back span { color: var(--secondary-text-color); font-size: 12px; } .publish-bar { position: fixed; left: 0; right: 0; margin: 0; } .publish-bar span { display: none; } .publish-bar button { flex: 1; } }
+  .draft-notice { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; max-width: 680px; margin: 0 auto 12px; }
+  .rule-detail, .draft, .review { margin: 3vh auto; max-width: 680px; }
+  .rule-detail, .review, [data-editor-region] > .card { padding: 18px 30px 28px; }
+  .rule-detail-heading, .review h1 { margin: 12px 0 20px; }
+  .rule-detail-heading h1 { min-width: 0; }
+  .rule-detail-heading, .editor-heading { display: flex; align-items: center; gap: 14px; }
+  .editor-heading { font-size: 1.5rem; margin-bottom: 6px; }
+  .device-icon { display: inline-flex; flex: none; align-items: center; justify-content: center; background: color-mix(in srgb, var(--primary-color) 12%, var(--card-background-color)); color: var(--ink-accent); padding: 11px; border-radius: 50%; }
+  .device-icon svg { width: 26px; height: 26px; }
+  .edit-back { display: flex; }
+  .edit-back button, .detail button.back, .review button.back { display: inline-flex; align-items: center; gap: 10px; margin-left: -10px; padding: 8px 10px; background: transparent; color: var(--ink-accent); font-weight: 600; }
+  .edit-back button::before, .back::before { content: ""; width: 9px; height: 9px; border-bottom: 2px solid; border-left: 2px solid; transform: rotate(45deg); }
+  .rule-status { font-weight: 600; font-size: 1.125rem; margin: 12px 0; padding: 14px; border-radius: 10px; color: var(--primary-text-color); background: var(--secondary-background-color); }
+  .rule-status[data-tone="attention"]::before { content: "!"; display: inline-block; margin-right: 10px; text-align: center; width: 1.15em; line-height: 1.15; border: 2px solid currentColor; border-radius: 50%; }
+  .rule-status[data-tone="attention"], .ledger-head.needs-attention { background: color-mix(in srgb, var(--warning-color, #ffa000) 16%, var(--card-background-color)); }
+  .rule-status[data-tone="ok"] { background: color-mix(in srgb, var(--success-color, #43a047) 15%, var(--card-background-color)); }
+  .rule-detail-section, .consequences, .consequences section, .rule-target { margin: 20px 0 12px; }
+  .rule-target { border-bottom: 1px solid var(--divider-color); padding-bottom: 8px; }
+  .detail-values { font-variant-numeric: tabular-nums; }
+  .detail-values > div { flex-wrap: wrap; align-items: baseline; padding-block: 12px; border-bottom: 1px solid var(--divider-color); gap: 4px 12px; }
+  .detail-values dd { font-weight: 500; text-align: start; }
+  .detail-actions, .rule-detail-actions { display: flex; justify-content: flex-end; margin-top: 20px; }
+  .rule-detail .link-button { min-height: 44px; color: var(--ink-accent); }
+  .editor-control { margin: 4px 0; }
+  .editor-control > span { display: flex; justify-content: space-between; gap: 8px; align-items: baseline; flex-wrap: wrap; }
+  .editor-control small { font-size: .9rem; font-weight: 400; }
+  .editor-range-head { font-weight: 600; }
+  .editor-range-head { display: flex; justify-content: space-between; gap: 8px; }
+  .editor-range output { color: var(--ink-accent); font-variant-numeric: tabular-nums; }
+  .editor-range input { accent-color: var(--ink-accent); padding: 0; margin: 0; cursor: pointer; }
+  .editor-disclosure { margin-top: 0; }
+  .editor-disclosure > .editor-stack { gap: 24px; padding-block: 12px; }
+  .inspector { display: block; padding: 6px 20px; }
+  .inspector h2 { margin: 20px 0 8px; }
+  .publish-bar { position: sticky; bottom: 0; z-index: 3; padding: 12px 16px calc(12px + env(safe-area-inset-bottom)); display: flex; justify-content: flex-end; align-items: center; gap: 8px; background: var(--card-background-color); border-top: 1px solid var(--divider-color); }
+  summary { display: list-item; padding: 11px 0; min-height: 44px; cursor: pointer; font-weight: 600; color: var(--ink-accent); }
+  .inspector summary, .advanced summary { color: var(--ink-accent); }
+  .about { max-width: 920px; margin: auto; }
+  .about summary { color: var(--secondary-text-color); font-weight: 400; }
+  .sr-status { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  .sticky-top { display: none; }
+  .form-grid > *, .row > *, .section-title > *, .subcard-head > *, .history-item > * { min-width: 0; }
+  .section-title, .subcard-head, .history-item { flex-wrap: wrap; }
+  .editor-stack .subcard { padding: 12px 0; border: 0; border-radius: 0; border-top: 1px solid var(--divider-color); background: transparent; }
+  .field span, .row span, .target-field span { font-size: .9rem; }
+  .editor-control > span { color: var(--primary-text-color); font-size: 1rem; }
+  .narrow .row, .narrow .form-grid { grid-template-columns: minmax(0, 1fr); }
+  @media (max-width: 700px) {
+    main { padding: 10px; }
+    .two-pane, .form-grid, .row, .detail-grid { grid-template-columns: minmax(0, 1fr); }
+    .card-header, .section-title, .alert-row-head { flex-direction: column; align-items: stretch; }
+    .rule-detail, .draft, .review { margin: 0 auto; }
+    .rule-detail, .review, [data-editor-region] > .card { padding: 12px 18px 22px; }
+    .publish-bar button, .rule-detail-actions button, .detail-actions button { flex: 1; }
+    .policy-workspace .publish-bar { flex-wrap: wrap; }
+    .policy-workspace .publish-bar span { display: none; }
+    .workspace-tabs button { padding-inline: 10px; }
+    .inspector { padding-inline: 18px; }
+    .device-icon { padding: 9px; }
+  }
 `;
 
 customElements.define("intentional-panel", IntentionalPanel);

@@ -14,14 +14,22 @@ names, and nested fields instead of silently changing a reference's meaning.
 
 ## Diagnostics
 
-The Intentional panel opens on an Intent Ledger that groups authored Rules by attention,
-activity, waiting, and disabled/paused state. Rule details join the stored YAML with the live
-world model so desired Targets, actual state, alignment, and relevant competing Intentions can
-be reviewed without reading YAML. Source YAML remains available from every Rule.
+The **Rules** tab puts exceptions first. Search by rule, room or device and use
+**Filters** to narrow the results. A rule shows the reported device state and
+the expected result. For groups, expand the matching devices to see the full
+list. **Technical details** includes the original request, resolved values,
+field providers, recent decisions and source YAML.
 
-Panel edits follow `Draft -> Checked -> Reviewed -> Published`. Review uses the isolated preview
-API and Publish remains unavailable if the reviewed candidate changes. Storage writes use the
-loaded generation, so a concurrent edit reports a conflict without discarding the local draft.
+Choose **Edit rule** to adjust supported conditions and device settings.
+**Advanced** holds timing, metadata and additional controls. Complex rules
+open in YAML so guided edits cannot drop unsupported fields.
+**Simulation and history** includes the rollback workflow.
+
+**Review changes** validates the draft and runs an isolated preview.
+Check the projected device changes or open **Compare YAML** to inspect the
+source. **Apply changes** saves the reviewed draft using the loaded generation.
+Editing the draft requires another review. A conflict with another writer
+leaves the local draft intact.
 
 Document validation reports warning-only findings for likely composition mistakes, including
 same-field shadowing, equal-precedence recency ties, conflicting light color groups, off-state

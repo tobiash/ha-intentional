@@ -11,7 +11,7 @@ testing, development, or in other contexts.
 
 from __future__ import annotations
 
-__version__ = "0.15.2"
+__version__ = "0.16.0"
 
 __all__ = [
     "AnimationFrame",
