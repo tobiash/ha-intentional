@@ -10,7 +10,7 @@ from typing import Any
 from .rule_store import StorageRuleStore
 
 PreparedRules = Any
-PrepareRules = Callable[[str], PreparedRules]
+PrepareRules = Callable[[str], Awaitable[PreparedRules]]
 CommitRules = Callable[[PreparedRules], Awaitable[None]]
 ArmRollback = Callable[[str, str], Awaitable[None]]
 
@@ -39,7 +39,7 @@ class RuleMutationCoordinator:
     async def async_reload(self) -> None:
         """Prepare and commit one stable durable document generation."""
         async with self._lock:
-            prepared = self._prepare(self._store.contents)
+            prepared = await self._prepare(self._store.contents)
             await self._commit(prepared)
 
     async def async_mutate_and_reload(
@@ -66,12 +66,12 @@ class RuleMutationCoordinator:
             if isinstance(result, str) or (isinstance(result, dict) and "error" in result):
                 return result, None
             try:
-                prepared = self._prepare(self._store.contents)
+                prepared = await self._prepare(self._store.contents)
                 await self._commit(prepared)
             except Exception as err:  # Durable and applied Rule sets must agree.
                 await self._store.async_restore(snapshot)
                 with contextlib.suppress(Exception):
-                    prepared = self._prepare(self._store.contents)
+                    prepared = await self._prepare(self._store.contents)
                     await self._commit(prepared)
                 return result, err
             if (

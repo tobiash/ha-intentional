@@ -37,6 +37,8 @@ import re
 from dataclasses import dataclass
 from typing import Any
 
+from .templates import template_referenced_entities
+
 # ── AST nodes ────────────────────────────────────────────────────────
 
 
@@ -645,12 +647,11 @@ def requires_state_change_pulse(ast: WhenAST) -> bool:
 
 
 def referenced_entities(rules: Any) -> frozenset[str]:
-    """Return entity_ids statically referenced by rule expressions.
+    """Return entity IDs statically referenced by rule expressions and templates.
 
     Walks the parsed AST of each rule's ``when``, ``hold_when``, and
-    ``hold_until_when`` expressions, collecting ``EntityRef`` values.
-    Excludes the ``__time__`` helper. Selector-based references are not
-    included (they resolve dynamically during evaluation); see ADR-0003.
+    ``hold_until_when`` expressions and looks for literal entity IDs in template
+    helper calls. Excludes the ``__time__`` helper and dynamic selector membership.
     """
     entity_ids: set[str] = set()
     for rule in rules:
@@ -664,6 +665,14 @@ def referenced_entities(rules: Any) -> frozenset[str]:
             entity_ids.update(_collect_entity_ids(ast))
         if rule.for_entity:
             entity_ids.add(rule.for_entity)
+        for output in (rule, *rule.intent_selectors):
+            for value in (output.set, output.cap, output.floor, output.offset, output.multiply):
+                entity_ids.update(template_referenced_entities(value))
+        for effect in rule.effects:
+            entity_ids.update(template_referenced_entities(effect.target))
+            entity_ids.update(template_referenced_entities(effect.data))
+        for alert in rule.alerts:
+            entity_ids.update(template_referenced_entities(alert.annotations))
     entity_ids.discard("__time__")
     return frozenset(entity_ids)
 

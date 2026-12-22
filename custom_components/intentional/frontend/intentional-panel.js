@@ -1901,6 +1901,8 @@ function visualModeError(block, definition) {
     block = normalizeEditorMetadata(block, definition);
   }
   const supportedTopLevel = new Set(["id", "enabled", "reason", "labels", "group", "profile", "notes", "authority", "confidence", "while", "observe", "after", "hold", "intent", "effect", "alert"]);
+  const holdError = holdVisualModeError(block, definition?.hold);
+  if (holdError) return holdError;
   if (definition) {
     const unsupported = Object.keys(definition).find(key => !supportedTopLevel.has(key));
     if (unsupported) return `Visual mode cannot safely edit the unsupported '${unsupported}' field.`;
@@ -1930,6 +1932,34 @@ function visualModeError(block, definition) {
   if (intentError) return `Visual mode is unavailable to prevent data loss: ${intentError} Edit this rule as YAML.`;
   if (String(block || "").split("\n").some(hasUnquotedInlineComment)) return "Visual mode is unavailable to prevent data loss: YAML scalar inline comments cannot be preserved by the visual editor. Edit this rule as YAML.";
   return "";
+}
+
+function holdVisualModeError(block, hold) {
+  const combinedError = "Visual mode cannot preserve Keep settings that combine 'until' and 'after'. Edit this rule as YAML.";
+  if (hold?.until != null && (hold.after != null || hold.after_when_stops != null)) return combinedError;
+
+  // The parsed definition is unavailable after the user edits YAML.
+  const source = String(block || "");
+  const lines = source.split(/\r?\n/);
+  const ruleFieldIndent = source.match(/^ *- +(?=id:)/m)?.[0].length ?? 2;
+  const header = new RegExp(`^ {${ruleFieldIndent}}(?:hold|'hold'|"hold")[ \\t]*:[ \\t]*(.*)$`);
+  const start = lines.findIndex(line => header.test(line));
+  if (start < 0) return "";
+  const value = lines[start].match(header)[1];
+  if (value && !value.startsWith("#")) return "Visual mode cannot preserve inline Keep settings. Edit this rule as YAML.";
+
+  const fields = new Set();
+  let childIndent;
+  for (const line of lines.slice(start + 1)) {
+    if (/^\s*(?:#.*)?$/.test(line)) continue;
+    const indent = line.match(/^ */)[0].length;
+    if (indent <= ruleFieldIndent) break;
+    childIndent ??= indent;
+    if (indent !== childIndent) continue;
+    const key = line.match(/^ *(?:['"])?(until|after|after_when_stops)(?:['"])?[ \t]*:/);
+    if (key) fields.add(key[1]);
+  }
+  return fields.has("until") && (fields.has("after") || fields.has("after_when_stops")) ? combinedError : "";
 }
 
 function unsupportedAlertConstruct(lines) {
@@ -2135,8 +2165,27 @@ function replaceRuleBlock(contents, ruleId, replacement) {
 }
 
 function appendRuleBlock(contents, replacement) {
-  const trimmed = String(contents || "").trimEnd();
-  return `${trimmed}${trimmed ? "\n" : ""}${String(replacement).trimEnd()}\n`;
+  const source = String(contents || "");
+  const block = String(replacement || "").trimEnd();
+  if (!block) return source;
+  if (!source.trim() || source.trim() === "[]") return `${block}\n`;
+
+  let root = "";
+  for (const line of source.split(/\r\n|[\r\n]/)) {
+    const start = line.match(/^---(?:[ \t]+(.*))?$/);
+    if (start) {
+      root = /^[ \t]*(?:#.*)?$/.test(start[1] || "") ? "" : start[1];
+    } else if (/^\.\.\.(?:[ \t]|$)/.test(line)) {
+      root = "...";
+    } else if (!root && !/^[ \t]*(?:#.*)?$/.test(line)) {
+      root = line;
+    }
+  }
+  // A separate list document keeps mapping sections and flow collections intact.
+  const blockSequence = /^-(?:[ \t\r\n]|$)/;
+  const separator = root && !(blockSequence.test(root) && blockSequence.test(block)) ? "---\n" : "";
+  const newline = /[\r\n]$/.test(source) ? "" : "\n";
+  return `${source}${newline}${separator}${block}\n`;
 }
 
 function extractRuleBlocks(contents) {
@@ -2147,7 +2196,7 @@ function extractRuleBlocks(contents) {
     if (!match) continue;
     let end = lines.length;
     for (let cursor = index + 1; cursor < lines.length; cursor += 1) {
-      if (/^---\s*$/.test(lines[cursor]) || /^\s*-\s+id:\s*/.test(lines[cursor])) { end = cursor; break; }
+      if (isRuleBlockBoundary(lines[cursor])) { end = cursor; break; }
     }
     blocks.push({ id: match[1], block: lines.slice(index, end).join("\n").trimEnd() + "\n" });
     index = end - 1;
@@ -2162,8 +2211,12 @@ function findRuleBlock(contents, ruleId) {
   for (let index = 0; index < lines.length; index += 1) if (idPattern.test(lines[index])) { start = index; break; }
   if (start < 0) return null;
   let end = lines.length;
-  for (let index = start + 1; index < lines.length; index += 1) if (/^---\s*$/.test(lines[index]) || /^\s*-\s+id:\s*/.test(lines[index])) { end = index; break; }
+  for (let index = start + 1; index < lines.length; index += 1) if (isRuleBlockBoundary(lines[index])) { end = index; break; }
   return { start, end };
+}
+
+function isRuleBlockBoundary(line) {
+  return /^(?:---|\.\.\.)(?:[ \t\r]|$)/.test(line) || /^\s*-\s+id:\s*/.test(line);
 }
 
 function extractScalar(contents, key) {

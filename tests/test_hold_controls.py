@@ -23,7 +23,7 @@ rules:
 ''')
     entry = MockConfigEntry(domain=DOMAIN, title="Intentional", data={CONF_RULE_DIR: str(tmp_path)})
     entry.add_to_hass(hass)
-    hass.states.async_set("light.test", "on", {"friendly_name": "Test light", "brightness": 255, "color_mode": "rgb", "rgb_color": [100, 0, 255]})
+    hass.states.async_set("light.test", "on", {"friendly_name": "Test light", "brightness": 255, "color_mode": "rgb", "rgb_color": (100, 0, 255)})
     hass.states.async_set("input_boolean.test", "on")
     assert await hass.config_entries.async_setup(entry.entry_id)
     try:
@@ -112,3 +112,29 @@ async def test_named_scope_controls_all_members_and_resume_only_that_scope(hass)
     await HoldButton(hass, entry, "scope:Living room lights", "resume").async_press()
     assert status.native_value == "automatic"
     assert [i.target for i in engine.list_active_user_intents()] == ["light.other"]
+
+
+@pytest.mark.asyncio
+async def test_hold_current_validates_entire_scope_before_applying(hass):
+    from unittest.mock import AsyncMock
+
+    from homeassistant.exceptions import HomeAssistantError
+
+    from custom_components.intentional._engine.engine import Engine
+    from custom_components.intentional._engine.target_policy import TargetPolicy
+    from custom_components.intentional.hold_controls import HoldButton
+
+    entry = MockConfigEntry(domain=DOMAIN)
+    engine = Engine()
+    engine.load_rules([], target_policies={
+        target: TargetPolicy(hold_controls="Room") for target in ("light.a", "light.b")
+    })
+    hass.data[DOMAIN] = {entry.entry_id: engine}
+    fire = AsyncMock()
+    hass.services.async_register(DOMAIN, "fire", fire)
+    hass.states.async_set("light.a", "on", {"color_mode": "xy", "xy_color": (0.25, 0.5)})
+    hass.states.async_set("light.b", "on", {"color_mode": "rgb", "rgb_color": (1, 2)})
+    button = HoldButton(hass, entry, "scope:Room", "current")
+    with pytest.raises(HomeAssistantError, match="light.b"):
+        await button.async_press()
+    fire.assert_not_called()

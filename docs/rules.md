@@ -794,6 +794,12 @@ effect:
     message: "Door opened at {{ now().strftime('%H:%M') }}"
 ```
 
+Use literal entity IDs in `states('sensor.example')` and
+`state_attr('sensor.example', 'attribute')` so Intentional can subscribe to those
+entities when it loads the document. Dynamically assembled IDs only have state
+available if the entity is already tracked. In Home Assistant, `now()` returns
+the current date and time in the configured time zone.
+
 Templates are not supported in target names, field names, operator names, or service names.
 
 ## Scenes

@@ -283,7 +283,10 @@ class AlertLifecycle:
                         instance.resolve_at_ms
                         if instance is not None and instance.resolve_at_ms is not None
                         else instance.active_at_ms + instance.for_ms
+                        # Only known evidence can promote a pending instance.
+                        # During grace/staleness wait for a fresh observation.
                         if instance is not None and instance.state == "pending"
+                        and observation.quality == "known"
                         else None,
                         unknown_since + observation.stale_after_ms
                         if observation.quality == "unknown"

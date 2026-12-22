@@ -122,3 +122,25 @@ async def test_deadline_stop_cancels_stalled_notification_without_accepting(hass
     assert finished.is_set()
     coordinator.async_accept_notification.assert_not_awaited()
     coordinator.async_reject_notification.assert_awaited_once()
+
+
+async def test_unchanged_overdue_deadline_waits_for_wake_or_stop(hass):
+    # Bound the regression even if the driver no longer yields to the event loop.
+    coordinator = Mock(
+        next_deadline_ms=Mock(return_value=0),
+        health=Mock(return_value={"status": "ok"}),
+    )
+    dispatcher = Mock(async_dispatch_due=AsyncMock(return_value=0))
+    driver = AlertDeadlineDriver(hass, coordinator, dispatcher)
+    advanced = asyncio.Event()
+
+    async def advance(**kwargs):
+        if advanced.is_set():
+            driver._stop.set()
+        advanced.set()
+
+    coordinator.async_advance = AsyncMock(side_effect=advance)
+    driver.start()
+    await asyncio.wait_for(advanced.wait(), timeout=1)
+    await asyncio.wait_for(driver.async_stop(), timeout=0.5)
+    dispatcher.async_dispatch_due.assert_awaited_once()

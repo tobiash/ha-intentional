@@ -9,6 +9,7 @@ SOURCE = ROOT / "src" / "intentional"
 BUNDLED = ROOT / "custom_components" / "intentional" / "_engine"
 
 MODULES = (
+    "__init__.py",
     "animation.py",
     "capabilities.py",
     "compositor.py",

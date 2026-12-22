@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from datetime import UTC, datetime
 
+import voluptuous as vol
 from homeassistant.components.button import ButtonEntity
 from homeassistant.components.select import SelectEntity
 from homeassistant.components.sensor import SensorEntity
@@ -144,7 +145,11 @@ class HoldButton(HoldEntity, ButtonEntity):
             for target in self.targets:
                 await self.hass.services.async_call(DOMAIN, "clear", {"target": target}, blocking=True, context=self._context)
             return
-        payloads = {}
+        # The integration imports the entity platforms before declaring its schemas.
+        from . import FIRE_SERVICE_SCHEMA
+
+        seconds = DURATIONS[self.hass.data[DOMAIN].get(duration_key(self.entry.entry_id, self.target), "1 hour")]
+        payloads = []
         for target in self.targets:
             state = self.hass.states.get(target)
             payload = {"state": "off"}
@@ -159,14 +164,22 @@ class HoldButton(HoldEntity, ButtonEntity):
                     mode = attrs.get("color_mode")
                     color = "color_temp_kelvin" if mode == "color_temp" else f"{mode}_color"
                     if attrs.get(color) is not None:
-                        payload["color_temp_k" if color == "color_temp_kelvin" else color] = attrs[color]
-            payloads[target] = payload
-        seconds = DURATIONS[self.hass.data[DOMAIN].get(duration_key(self.entry.entry_id, self.target), "1 hour")]
-        for target, payload in payloads.items():
-            await self.hass.services.async_call(DOMAIN, "fire", {
-                "target": target, "hold": True, "resume": "until_resumed" if seconds is None else "timed",
-                **({"ttl": seconds} if seconds is not None else {}), **payload,
-            }, blocking=True, context=self._context)
+                        value = attrs[color]
+                        field = "color_temp_k" if color == "color_temp_kelvin" else color
+                        payload[field] = list(value) if isinstance(value, tuple) else value
+            # Validate the entire scope before applying the first member.
+            try:
+                payloads.append(FIRE_SERVICE_SCHEMA({
+                    "target": target, "hold": True,
+                    "resume": "until_resumed" if seconds is None else "timed",
+                    **({"ttl": seconds} if seconds is not None else {}), **payload,
+                }))
+            except vol.Invalid as err:
+                raise HomeAssistantError(f"Cannot hold invalid settings for {target}") from err
+        for payload in payloads:
+            await self.hass.services.async_call(
+                DOMAIN, "fire", payload, blocking=True, context=self._context
+            )
 
 
 class HoldStatus(HoldEntity, SensorEntity):

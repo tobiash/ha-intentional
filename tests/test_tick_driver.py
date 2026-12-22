@@ -254,6 +254,8 @@ async def test_stopped_driver_forces_final_checkpoint_without_running_a_cycle(cy
 
 async def test_stable_stages_are_throttled_but_pulses_force_alert_observation(cycle):
     driver = cycle.driver
+    driver.engine.alert_observations = Mock(wraps=driver.engine.alert_observations)
+    driver.engine.list_authored_rule_statuses = Mock(wraps=driver.engine.list_authored_rule_statuses)
     await driver.async_step()
     await driver.async_step()
     assert driver.alerting.async_observe.await_count == 1
@@ -266,3 +268,5 @@ async def test_stable_stages_are_throttled_but_pulses_force_alert_observation(cy
     await driver.async_step()
     assert driver.alerting.async_observe.await_count == 3
     assert driver.publication.publish_if_changed.call_count == 2
+    assert driver.engine.alert_observations.call_count == 3
+    assert driver.engine.list_authored_rule_statuses.call_count == 4

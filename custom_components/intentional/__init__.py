@@ -83,7 +83,6 @@ from .diagnostics import (
     record_diagnostic,
     record_intentional_context_ignored_for_drift,
 )
-from .document_validation import load_and_preflight_document
 from .lifecycle_writer import LifecycleWriter, lifecycle_writer_key
 from .publication import EntityPublication, publication_key
 from .rule_mutation import RuleMutationCoordinator, mutation_coordinator_key
@@ -401,7 +400,10 @@ async def _async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             dict(state.attributes) if (state := hass.states.get(entity_id)) is not None else None
         ),
     )
-    engine = Engine(selector_resolver=selector_planner.resolve)
+    engine = Engine(
+        selector_resolver=selector_planner.resolve,
+        template_timezone=dt_util.DEFAULT_TIME_ZONE,
+    )
     domain_data[entry.entry_id] = engine
     rule_store = StorageRuleStore(hass, entry.entry_id)
     hass.data[DOMAIN][rule_store_key(entry.entry_id)] = rule_store
@@ -551,6 +553,7 @@ async def _async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         set(engine.list_active_targets()) | set(_reconciler.pending_withdraw_targets())
     )
     _sync_state_into_engine(hass, engine, entity_ids=set(selector_planner.relevant))
+    sync_time_context_into_engine(engine, dt_util.now())
     engine.evaluate_all()
     startup_events = _reconciler.classify_restored_states(
         engine,
@@ -616,15 +619,14 @@ async def _async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     )
     hass.data[DOMAIN][lifecycle_writer_key(entry.entry_id)] = lifecycle_writer
 
-    def _prepare_rules(contents: str) -> tuple[list[Rule], set[str]]:
+    async def _prepare_rules(contents: str) -> tuple[list[Rule], frozenset[str]]:
         try:
-            new_rules, _findings = load_and_preflight_document(contents)
-            engine.validate_rules(new_rules)
+            new_rules = await rule_store.async_preflight(contents)
         except Exception as err:
             raise HomeAssistantError(f"Rule reload failed: {err}") from err
         return new_rules, referenced_entities(new_rules)
 
-    async def _commit_rules(prepared: tuple[list[Rule], set[str]]) -> None:
+    async def _commit_rules(prepared: tuple[list[Rule], frozenset[str]]) -> None:
         new_rules, new_referenced = prepared
         async with _runtime.mutation_lock:
             unchanged_ids = engine.load_rules(new_rules)
@@ -679,7 +681,9 @@ async def _async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         alerting=alerting, alert_deadlines=alerting_deadline_driver,
         rollback=automatic_rollback, rules=rule_store, publication=publication,
         prepare_inputs=_prepare_tick_inputs,
-        record_activity=lambda previous: _record_rule_activity_changes(hass, engine, previous),
+        record_activity=lambda previous, statuses: _record_rule_activity_changes(
+            hass, statuses, previous
+        ),
         commit_events=lambda events, now_ms: _apply_reconciliation_events(
             hass, engine, events, now_ms=now_ms,
             rate_limiter=_diagnostic_rate_limiter, reconciler=_reconciler,
@@ -784,6 +788,7 @@ async def _async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     # Catch changes during awaited setup before any worker can dispatch.
     _sync_state_into_engine(hass, engine, entity_ids=set(selector_planner.relevant))
+    sync_time_context_into_engine(engine, dt_util.now())
     engine.evaluate_all()
     alerting_deadline_driver.start(entry)
     _runtime.tick_task = entry.async_create_background_task(
@@ -1115,11 +1120,10 @@ def _monotonic_ms() -> int:
 
 def _record_rule_activity_changes(
     hass: HomeAssistant,
-    engine: Engine,
+    statuses: dict[str, dict[str, Any]],
     previous_active: set[str],
 ) -> set[str]:
     """Record authored rule fire/withdraw transitions."""
-    statuses = engine.list_authored_rule_statuses()
     active = {
         rule_id
         for rule_id, status in statuses.items()

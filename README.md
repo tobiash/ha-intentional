@@ -76,12 +76,12 @@ What happens:
 
 - **Structured rules** using `while:`, `intent:`, optional `hold:`, and optional `effect:`.
 - **Reconciliation loop** that compares desired records with actual HA state and skips redundant calls.
-- **Authority tiers**: `sensor < automation < user`, with confidence and recency tiebreakers.
+- **Authority tiers** follow `sensor < automation < user < important < hold < protected`, with confidence and recency tiebreakers.
 - **Field-level operators**: direct values, `min`/`floor`, `max`/`cap`, `offset`, and `multiply`.
 - **Dwell and lifecycle**: top-level `after`, `hold.while`, stable `hold.until`, `hold.after`, target `ttl`, and restart-safe lifecycle persistence.
 - **Transition policies**: `apply.transition.assert`, `change`, and `withdraw` for HA-native light transitions.
 - **Generated values**: sample durable fields, such as RGB colors, on fixed or random intervals.
-- **Manual override handling**: stable state drift on managed targets becomes a temporary user intent.
+- **Manual overrides** can expire on a timer, after stable vacancy, at an activation boundary, or on explicit resumption. [Explicit holds](docs/rules.md#authority-and-explicit-holds) can also cover future activations.
 - **HA UI controls**: sidebar rule editor, global automation switch, per-rule enable switches, reload, and clear-manual-override controls.
 - **Storage-backed YAML editor** for validation, dry-run preview, save, and rollback history.
 - **Agent-friendly HTTP API** for schema, validation, dry run, world model, stored rules, and explanations.
@@ -104,7 +104,8 @@ What happens:
 
 ```bash
 cd /config/custom_components
-git clone https://github.com/tobiash/ha-intentional.git intentional
+git clone https://github.com/tobiash/ha-intentional.git /tmp/ha-intentional
+cp -R /tmp/ha-intentional/custom_components/intentional .
 ```
 
 Restart Home Assistant, then add the `Intentional` integration from Settings.

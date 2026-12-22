@@ -810,3 +810,27 @@ def engine_observation(
         inactive_reason=inactive_reason,
         quality=quality,
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("recovered", [True, False])
+async def test_unknown_pending_alert_waits_for_evidence_without_busy_loop(recovered):
+    store = MemoryAlertStore()
+    coordinator = AlertCoordinator(store)
+    known = AlertObservation(
+        "health", "Degraded", "warning", "Unhealthy", True,
+        for_ms=900_000, stale_after_ms=300_000,
+    )
+    await coordinator.async_observe([known], now_ms=0)
+    await coordinator.async_observe([replace(known, quality="unknown")], now_ms=700_000)
+    assert coordinator.next_deadline_ms() == 1_000_000  # Grace, not pending expiry.
+    await coordinator.async_advance(now_ms=1_000_000)
+    assert coordinator.list_alerts()[0]["evaluation_status"] == "stale"
+    assert coordinator.list_alerts()[0]["state"] == "pending"
+    assert coordinator.next_deadline_ms() is None
+
+    restored = AlertCoordinator(store)
+    await restored.async_load()
+    assert restored.next_deadline_ms() is None
+    await restored.async_observe([replace(known, active=recovered)], now_ms=1_100_000)
+    assert restored.list_alerts()[0]["state"] == ("firing" if recovered else "inactive")

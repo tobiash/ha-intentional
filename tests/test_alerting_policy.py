@@ -721,3 +721,26 @@ inhibit_rules:
         simulate_alerting_policy(
             base.replace("{rules}", cycle), [{"service": "power"}]
         )
+
+
+def test_repeated_routing_reuses_only_parsed_policy(monkeypatch):
+    from unittest.mock import Mock
+
+    from intentional.alerting import policy
+
+    contents = """
+route: {id: cache-test, receiver: family}
+receivers:
+  - {name: family, destinations: [{type: persistent_notification}]}
+"""
+    load = Mock(wraps=policy.yaml.safe_load)
+    monkeypatch.setattr(policy.yaml, "safe_load", load)
+    result = simulate_alerting_policy(contents, [{"area": "office"}])
+    result[0]["fanout"][0]["destination"]["type"] = "modified"
+    second = simulate_alerting_policy(contents, [{"area": "hall"}])
+    assert second[0]["fanout"][0]["destination"]["type"] == "persistent_notification"
+    assert second[0]["labels"]["area"] == "hall"
+    assert load.call_count == 1
+    simulate_alerting_policy(contents, [], default_timezone="Europe/Berlin")
+    simulate_alerting_policy(contents.replace("cache-test", "edited"), [])
+    assert load.call_count == 3

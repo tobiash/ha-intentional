@@ -11,7 +11,7 @@ import asyncio
 import logging
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from ._engine.ha_adapter import clear_state_change_pulses
 from ._engine.runtime import TickRuntime, monotonic_ms
@@ -62,7 +62,7 @@ class TickDriver:
     rules: StorageRuleStore
     publication: EntityPublication
     prepare_inputs: Callable[[], None]
-    record_activity: Callable[[set[str]], set[str]]
+    record_activity: Callable[[set[str], dict[str, dict[str, Any]]], set[str]]
     commit_events: Callable[[list[ReconciliationEvent], int], None]
     dispatch_effects: Callable[[set[str], int, Callable[[], Awaitable[None]]], Awaitable[set[str] | None]]
     clock: Callable[[], int] = monotonic_ms
@@ -125,11 +125,17 @@ class TickDriver:
                 started = self.clock()
                 self.prepare_inputs()
                 self.engine.evaluate_all()
-                observations = self.engine.alert_observations(
-                    drain.tokens, drain.source_timestamps_ms
-                )
+                statuses = self.engine.list_authored_rule_statuses()
+                observations = None
+                if self.alerting.available and runtime.stage_due(
+                    "alert_observation", now_ms=self.clock(),
+                    interval_ms=STABLE_STAGE_INTERVAL_MS, force=bool(drain),
+                ):
+                    observations = self.engine.alert_observations(
+                        drain.tokens, drain.source_timestamps_ms, statuses=statuses,
+                    )
                 now_ms = self.clock()
-                runtime.active_rule_ids = self.record_activity(runtime.active_rule_ids)
+                runtime.active_rule_ids = self.record_activity(runtime.active_rule_ids, statuses)
                 self.engine.tick(runtime.tick_interval_ms)
                 revision = runtime.advance_revision()
                 self.writer.mutated()
@@ -137,10 +143,7 @@ class TickDriver:
             evaluation = False
 
             started = self.clock()
-            if self.alerting.available and runtime.stage_due(
-                "alert_observation", now_ms=started,
-                interval_ms=STABLE_STAGE_INTERVAL_MS, force=bool(drain),
-            ):
+            if observations is not None:
                 async with asyncio.timeout(ALERT_OBSERVATION_TIMEOUT_SECONDS):
                     await self.alerting.async_observe(observations, now_ms=self.engine.now_ms())
                 self.alert_deadlines.wake()

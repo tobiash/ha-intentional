@@ -5,7 +5,9 @@ from __future__ import annotations
 import json
 import subprocess
 from pathlib import Path
+from textwrap import indent
 
+import pytest
 import yaml
 
 from intentional.yaml_loader import load_rules_from_string
@@ -1064,6 +1066,96 @@ def test_source_is_preserved_until_guided_form_is_actually_edited() -> None:
     })()''')
     assert result["source"] == result["original"]
     assert result["candidate"] == "# standalone\n" + result["original"]
+
+
+_EXISTING_RULE = "- id: existing\n  while: {binary_sensor.ready: on}\n  intent: {light.one: {state: on}}\n"
+_TARGET_POLICIES = "targets:\n  light.one:\n    manual_override: {resume: activation}\n"
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "",
+        "[]\n",
+        "# Starter document\n",
+        _EXISTING_RULE,
+        "[{id: existing, while: {binary_sensor.ready: on}, intent: {light.one: {state: on}}}]\n",
+        _EXISTING_RULE + "... # document end\n",
+        _EXISTING_RULE + "--- # empty document\n",
+        _EXISTING_RULE + "--- # policies\n" + _TARGET_POLICIES + "rules: [] # authored rules\n",
+        _TARGET_POLICIES,
+        "rules:\n" + indent(_EXISTING_RULE, "  ") + _TARGET_POLICIES,
+        indent(_EXISTING_RULE, "  "),
+    ],
+)
+def test_add_rule_preserves_existing_documents(source: str) -> None:
+    candidate = _run_panel_js(f'''(() => {{
+      const panel = new IntentionalPanel();
+      panel._render = () => {{}};
+      panel._contents = {json.dumps(source)};
+      panel._newRule();
+      const form = panel._selectedRuleForm;
+      form.id = "added";
+      form.conditions[0].entity = "binary_sensor.ready";
+      form.intents[0].target = "light.one";
+      panel._formEdited = true;
+      return panel._candidateContents();
+    }})()''')
+    original = load_rules_from_string(source)
+    updated = load_rules_from_string(candidate)
+    assert [rule.id for rule in updated] == [*(rule.id for rule in original), "added"]
+    assert updated.target_policies == original.target_policies
+    if source.strip() != "[]":
+        assert candidate.startswith(source)
+
+
+@pytest.mark.parametrize("end", ["", "... # document end\n"])
+def test_rule_edit_respects_yaml_document_markers_with_comments(end: str) -> None:
+    source = _EXISTING_RULE + end + "--- # policies\n" + _TARGET_POLICIES
+    replacement = _EXISTING_RULE.replace("state: on", "state: off")
+    candidate = _run_panel_js(
+        f"replaceRuleBlock({json.dumps(source)}, 'existing', {json.dumps(replacement)})"
+    )
+    assert candidate == source.replace(_EXISTING_RULE, replacement)
+
+
+@pytest.mark.parametrize(
+    "hold",
+    [
+        "  hold:\n    until:\n      binary_sensor.room: off\n      for: 15s\n    after: 2m\n",
+        """  'hold': # Keep the light on
+    "after_when_stops": 2m
+    until:
+        binary_sensor.room: off
+        for: 15s
+""",
+        "  hold: {until: {binary_sensor.room: off, for: 15s}, after: 2m}\n",
+    ],
+)
+def test_combined_hold_stays_yaml_only_with_or_without_backend_definition(hold: str) -> None:
+    source = (
+        "- id: presence\n  while:\n    binary_sensor.room: on\n"
+        + hold
+        + "  intent:\n    light.one:\n      state: on\n"
+    )
+    result = _run_panel_js(f'''(() => {{
+      const source = {json.dumps(source)};
+      const definition = {json.dumps(yaml.safe_load(source)[0])};
+      const panel = new IntentionalPanel();
+      panel._render = () => {{}};
+      panel._contents = source;
+      panel._rules = parseDocumentRuleSummaries(source, [{{id: "presence", definition}}]);
+      panel._selectRule("presence", {{render: false}});
+      const initialMode = panel._editorMode;
+      panel._selectedRuleContents = source.replace("2m", "3m");
+      panel._showVisualRule();
+      return {{initialMode, mode: panel._editorMode, candidate: panel._candidateContents()}};
+    }})()''')
+    assert result["initialMode"] == result["mode"] == "yaml"
+    assert result["candidate"] == source.replace("2m", "3m")
+    rule = load_rules_from_string(result["candidate"])[0]
+    assert rule.hold_until_for_ms == 15_000
+    assert rule.linger_ms == 180_000
 
 
 def test_stale_preview_cannot_review_newer_candidate() -> None:

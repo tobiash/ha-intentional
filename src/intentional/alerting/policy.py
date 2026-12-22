@@ -8,6 +8,7 @@ import json
 import re
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
+from functools import lru_cache
 from typing import Any, Protocol
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -349,11 +350,13 @@ def receiver_destinations(
     return [dict(destination.data) for destination in receiver.destinations]
 
 
+@lru_cache(maxsize=4)
 def _load_policy(
     contents: str,
     *,
     default_timezone: str = "UTC",
 ) -> tuple[Route, dict[str, Receiver], dict[str, Interval], tuple[InhibitRule, ...]]:
+    """Cache parsed definitions only. Projections copy destination data for callers."""
     try:
         raw = yaml.safe_load(contents)
     except yaml.YAMLError as err:

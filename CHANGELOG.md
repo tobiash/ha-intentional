@@ -5,6 +5,23 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.15.1] - 2026-12-22
+
+### Fixed
+
+- Pending Alerts now wait for fresh evidence when inputs become unknown. The deadline worker yields if an overdue deadline cannot advance.
+- Effect rendering failures no longer queue partial batches. Startup initializes local time before evaluating restored Rules, preventing duplicate nighttime activations.
+- A successful tick clears the automatic rollback failure streak.
+- Fixed-duration retention restarts after renewed demand. Vacancy-based manual control checks availability and current Rule demand, including on reload.
+- Hold current settings accepts Home Assistant color tuples and validates all scope members before dispatch.
+- The editor preserves target policies when adding Rules to multi-document YAML. Combined `hold.until` and `hold.after` settings stay in YAML mode to prevent data loss.
+- Templates track literal entity dependencies, read Home Assistant attributes and support `now()` in the configured time zone.
+
+### Performance
+
+- The tick driver shares Rule status between activity tracking and Alert observation. It skips unnecessary Alert work between observations while preserving pulse delivery.
+- Compiled templates and parsed routing policies use bounded caches. Stored document preflight runs in the executor and reuses validated definitions on commit.
+
 ## [0.15.0] - 2026-11-18
 
 ### Added

@@ -273,12 +273,19 @@ class AlertDeadlineDriver:
                     self._coordinator.record_runtime_error(type(err).__name__)
                     _LOGGER.exception("Alert deadline processing failed")
                     await asyncio.sleep(1)
-                if self._coordinator.health()["status"] == "degraded":
-                    await asyncio.sleep(1)
-                continue
+                # An unchanged overdue deadline must yield even when both
+                # coroutines completed synchronously. A fresh observation or
+                # shutdown can wake the worker during the retry delay.
+                if (self._coordinator.health()["status"] != "degraded"
+                        and self._coordinator.next_deadline_ms() != deadline):
+                    continue
+                timeout = 1.0
+            else:
+                timeout = (
+                    None if deadline is None else max(0, (deadline - now_ms) / 1_000)
+                )
+            if self._stop.is_set():
+                break
             self._wake.clear()
-            timeout = (
-                None if deadline is None else max(0, (deadline - now_ms) / 1_000)
-            )
             with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(self._wake.wait(), timeout=timeout)

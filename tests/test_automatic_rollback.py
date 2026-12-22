@@ -93,6 +93,23 @@ async def test_fence_and_fingerprint_must_remain_identical():
     assert coordinator.calls == 0
 
 
+async def test_alternating_faults_and_successes_across_revisions_never_roll_back():
+    guard, rules, coordinator = await make_guard()
+    revision = 7
+    for _ in range(2):
+        await guard.async_failure(RuntimeError("fault"), stage="evaluation", generation="new", revision=revision)
+        assert guard.health()["consecutive_failures"] == 1
+        await guard.async_success(generation="new", revision=revision, next_revision=revision + 1)
+        assert guard.health()["consecutive_failures"] == 0
+        assert guard._journal["fingerprint"] is None
+        revision += 1
+    await guard.async_failure(RuntimeError("fault"), stage="evaluation", generation="new", revision=revision)
+    assert rules.generation == "new"
+    assert coordinator.calls == 0
+    assert guard.health()["state"] == "armed"
+    assert guard.health()["last_error"] == "fault"
+
+
 async def test_ten_successful_ticks_disarm():
     guard, _rules, _coordinator = await make_guard()
     revision = 7

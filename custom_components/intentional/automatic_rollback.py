@@ -94,6 +94,9 @@ class AutomaticRollback:
             return
         self._journal["success_ticks"] = int(self._journal.get("success_ticks", 0)) + 1
         self._journal["revision"] = next_revision
+        # Keep the last diagnostic error across a successful tick.
+        self._journal["fingerprint"] = None
+        self._journal["consecutive_failures"] = 0
         armed_at = self._parse_time(self._journal.get("armed_at"))
         stable_seconds = (_utc_now() - armed_at).total_seconds() if armed_at else 0
         if self._journal["success_ticks"] >= SUCCESS_TICK_LIMIT or stable_seconds >= STABLE_SECONDS:

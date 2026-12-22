@@ -44,6 +44,7 @@ import time
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, fields, is_dataclass, replace
+from datetime import tzinfo
 from enum import Enum
 from pathlib import Path
 from typing import Any
@@ -159,6 +160,7 @@ class Engine:
         *,
         clock_fn: Callable[[], int] | None = None,
         selector_resolver: SelectorResolver | None = None,
+        template_timezone: tzinfo | None = None,
     ) -> None:
         self._rules: dict[str, _ParsedRule] = {}
         self._target_policies: dict[str, TargetPolicy] = {}
@@ -180,7 +182,7 @@ class Engine:
         self._log: list[str] = []  # last N log lines for diagnostics
         self._active_effect_rule_ids: set[str] = set()
         self._effect_outbox: list[EffectOutboxRecord] = []
-        self._template_renderer = TemplateRenderer()
+        self._template_renderer = TemplateRenderer(clock_ms=self.now_ms, timezone=template_timezone)
         self._alert_annotation_cache: dict[str, dict[str, str]] = {}
         self._generated_fields: dict[tuple[str, str], GeneratedFieldState] = {}
         self._enabled = True
@@ -731,11 +733,10 @@ class Engine:
             i.vacancy_entity for i in self._active_intents if i.vacancy_entity
         }
 
-    def _manual_released(self, intent: Intent, now: int) -> bool:
-        if intent.manual_resume != "until_vacant":
-            return False
+    def _manual_released(self, intent: Intent, now: int, active_intents: list[Intent]) -> bool:
         value = self.state.get(f"{intent.vacancy_entity}.state")
-        if value not in ("off", False):
+        availability = self.state.get(f"{intent.vacancy_entity}.availability")
+        if availability in ("unknown", "unavailable") or value not in ("off", False):
             self._manual_vacant_since.pop(intent.target, None)
             return False
         since = self._manual_vacant_since.setdefault(intent.target, now)
@@ -746,13 +747,14 @@ class Engine:
         if intent.set.get("state") == "off":
             underlying = resolve_intents(
                 intent.target,
-                [i for i in self._active_intents if i.target == intent.target and i.rule_id],
+                [i for i in active_intents if i.target == intent.target and i.rule_id],
                 into_the_future_ms=now,
             )
             if underlying is not None:
                 value = underlying.value
                 if value.get("state") == "on" or (value.get("state") != "off" and any(k in value for k in ("brightness", "brightness_pct"))):
                     return False
+        self._manual_vacant_since.pop(intent.target, None)
         return True
 
     def emit_user_intent(
@@ -857,6 +859,7 @@ class Engine:
         #   "how long to keep it around after the rule withdraws")
         # - Keep user/manual intents (no rule_id) until their TTL expires
         new_active: list[Intent] = []
+        vacancy_intents: list[Intent] = []
         for intent in self._active_intents:
             if self._intent_is_paused(intent):
                 continue
@@ -865,21 +868,26 @@ class Engine:
                 if (
                     intent.rule_id in firing
                     and parsed is not None
-                    and parsed.rule.dynamic_hold_after is not None
+                    and not parsed.rule.edge_created
+                    and (parsed.rule.scene is None or intent.authority is not Authority.USER)
+                    and (parsed.rule.linger_ms or parsed.rule.dynamic_hold_after is not None)
                 ):
+                    # A renewed level condition replaces its retained contribution.
                     if not intent.selector_generated:
                         new_active.append(self._spawn_intent_from_rule(parsed.rule, now))
-                    self._rule_active_since[intent.rule_id] = now
-                    self._frozen_hold_after.pop(intent.rule_id, None)
+                    if parsed.rule.dynamic_hold_after is not None:
+                        self._rule_active_since[intent.rule_id] = now
+                        self._frozen_hold_after.pop(intent.rule_id, None)
                     self._animation_started_at[intent.rule_id] = now
                     continue
                 if not intent.is_expired(into_the_future_ms=now):
                     new_active.append(intent)
                 continue
             if not intent.rule_id:
-                # Manual user intent — keep until TTL expires
-                if not intent.is_expired(into_the_future_ms=now) and not self._manual_released(intent, now):
+                if not intent.is_expired(into_the_future_ms=now):
                     new_active.append(intent)
+                    if intent.manual_resume == "until_vacant":
+                        vacancy_intents.append(intent)
                 else:
                     self._manual_vacant_since.pop(intent.target, None)
                 continue
@@ -936,14 +944,15 @@ class Engine:
                 )
                 for intent in self._spawn_intents_from_selectors(rule, now)
             )
-        for rule_id, _target in firing.items():
+        new_effects: list[EffectOutboxRecord] = []
+        for rule_id in firing:
             parsed = self._rules[rule_id]
             if parsed.rule.effects and rule_id not in self._active_effect_rule_ids:
                 activation_id = str(uuid.uuid4())
                 fingerprint = parsed.fingerprint
                 for effect_index, effect in enumerate(parsed.rule.effects):
                     rendered = self._template_renderer.render_effect(effect, self.state)
-                    self._effect_outbox.append(
+                    new_effects.append(
                         EffectOutboxRecord(
                             activation_id=activation_id,
                             rule_id=rule_id,
@@ -968,6 +977,10 @@ class Engine:
                     self._rule_active_since.setdefault(rule_id, now)
                 self._animation_started_at[rule_id] = now
 
+        # Test vacancy release against the contributions for this evaluation.
+        for intent in vacancy_intents:
+            if self._manual_released(intent, now, new_active):
+                new_active.remove(intent)
         self._active_intents = new_active
         self._update_manual_sessions(now, set(_for_remaining))
         active_rule_ids = {intent.rule_id for intent in new_active if intent.rule_id}
@@ -982,6 +995,7 @@ class Engine:
         self._active_effect_rule_ids = {
             rule_id for rule_id in firing if self._rules[rule_id].rule.effects
         }
+        self._effect_outbox.extend(new_effects)
 
     def list_effect_outbox(self, *, include_acknowledged: bool = True) -> list[EffectOutboxRecord]:
         """Return a snapshot of durable Effect delivery records."""
@@ -1686,14 +1700,19 @@ class Engine:
         self,
         pulse_tokens: dict[str, object] | None = None,
         pulse_source_timestamps_ms: dict[str, int] | None = None,
+        *,
+        statuses: dict[str, dict[str, Any]] | None = None,
     ) -> tuple[AlertObservation, ...]:
         """Return one current observation per authored Alert declaration."""
-        statuses = self.list_authored_rule_statuses()
         observations: list[AlertObservation] = []
         seen: set[tuple[str, str]] = set()
         evaluated_authored_rules: set[str] = set()
         for parsed in self._rules.values():
             rule = parsed.rule
+            if not rule.alerts:
+                continue
+            if statuses is None:
+                statuses = self.list_authored_rule_statuses()
             rule_id = rule.authored_rule_id or rule.id
             if rule_id in evaluated_authored_rules:
                 continue

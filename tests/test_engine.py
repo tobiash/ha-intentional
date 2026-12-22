@@ -20,6 +20,8 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from intentional.engine import Engine
 from intentional.intent import Authority
 from intentional.target_policy import TargetPolicy
@@ -87,6 +89,35 @@ def test_dynamic_hold_boundaries_first_match_and_zero_withdrawal() -> None:
     assert engine.list_active_intents("light.one") == []
 
 
+def test_edge_intent_with_hold_after_keeps_original_ttl() -> None:
+    engine = Engine(clock_fn=lambda: 0)
+    engine.load_rules(load_rules_from_string("""
+- id: door-edge
+  observe:
+    changed:
+      binary_sensor.door: {to: on}
+  hold:
+    after:
+      tiers: [{active_for: 0s, duration: 30s}]
+      adjustments: []
+      max: 30s
+  intent:
+    light.one: {state: on, ttl: 5s}
+"""))
+    engine.update_state("binary_sensor.door", "on")
+    engine.update_state("binary_sensor.door", True, field="changed")
+    engine.evaluate_all()
+
+    engine.advance_clock(2_000)
+    engine.evaluate_all()
+    assert engine.list_active_intents("light.one")[0].expires_at_ms() == 5_000
+
+    engine.update_state("binary_sensor.door", False, field="changed")
+    engine.advance_clock(3_000)
+    engine.evaluate_all()
+    assert engine.resolve("light.one") is None
+
+
 def test_dynamic_hold_reactivation_starts_fresh_and_can_freeze_again() -> None:
     now = [0]
     engine = Engine(clock_fn=lambda: now[0])
@@ -130,22 +161,24 @@ def test_dynamic_hold_reactivation_starts_fresh_and_can_freeze_again() -> None:
     assert second["expires_at_ms"] == second_intent.expires_at_ms()
 
 
-def test_dynamic_hold_selector_reactivation_refreshes_current_membership_once() -> None:
+@pytest.mark.parametrize("hold_after", ["30s", """
+      tiers:
+        - {active_for: 0s, duration: 30s}
+      adjustments: []
+      max: 30s
+"""])
+def test_hold_selector_reactivation_refreshes_current_membership_once(hold_after: str) -> None:
     now = [0]
     selected = ["light.one", "light.two"]
     engine = Engine(
         clock_fn=lambda: now[0],
         selector_resolver=lambda _selector: list(selected),
     )
-    engine.load_rules(load_rules_from_string("""
-- id: adaptive-selector
-  while: {binary_sensor.motion: on}
+    engine.load_rules(load_rules_from_string(f"""
+- id: retained-selector
+  while: {{binary_sensor.motion: on}}
   hold:
-    after:
-      tiers:
-        - {active_for: 0s, duration: 30s}
-      adjustments: []
-      max: 30s
+    after: {hold_after}
   intent:
     select:
       - domain: light
@@ -179,6 +212,42 @@ def test_dynamic_hold_selector_reactivation_refreshes_current_membership_once() 
     assert engine.resolve("light.one") is None
     assert engine.resolve("light.two").value == {"state": "on"}
     assert engine.resolve("light.three").value == {"state": "on"}
+
+
+def test_static_hold_restarts_after_latest_withdrawal() -> None:
+    engine = Engine(clock_fn=lambda: 0)
+    engine.load_rules(load_rules_from_string("""
+- id: presence
+  while: {binary_sensor.room: on}
+  hold: {after: 30s}
+  intent: {light.room: {state: on}}
+"""))
+    engine.update_state("binary_sensor.room", "on")
+    engine.evaluate_all()
+
+    engine.advance_clock(1_000)
+    engine.update_state("binary_sensor.room", "off")
+    engine.evaluate_all()
+    assert engine.list_active_intents("light.room")[0].expires_at_ms() == 31_000
+
+    engine.advance_clock(10_000)
+    engine.update_state("binary_sensor.room", "on")
+    engine.evaluate_all()
+    active, = engine.list_active_intents("light.room")
+    assert active.ignore_when is False
+    assert active.expires_at_ms() is None
+
+    engine.advance_clock(10_000)
+    engine.update_state("binary_sensor.room", "off")
+    engine.evaluate_all()
+    assert engine.list_active_intents("light.room")[0].expires_at_ms() == 51_000
+
+    engine.advance_clock(10_000)
+    engine.evaluate_all()
+    assert engine.resolve("light.room").value == {"state": "on"}
+    engine.advance_clock(20_000)
+    engine.evaluate_all()
+    assert engine.resolve("light.room") is None
 
 
 def test_dynamic_hold_provenance_expiry_matches_intent_expiry() -> None:
@@ -1502,6 +1571,46 @@ rules:
         restored.update_state("binary_sensor.front_door", "on")
         restored.evaluate_all()
         assert [effect.service for effect in restored.due_effects()] == ["mobile_app_phone"]
+
+    def test_failed_effect_render_keeps_outbox_and_deduplication_unchanged(self) -> None:
+        engine = Engine(clock_fn=lambda: 1_000)
+        engine.load_rules(load_rules_from_string("""
+- id: queued
+  while: {input_boolean.queued: on}
+  effect: {service: notify.queued}
+- id: earlier
+  while: {input_boolean.demo: on}
+  effect: {service: notify.earlier}
+- id: batch
+  while: {input_boolean.demo: on}
+  effect:
+    - service: notify.first
+      data: {message: First}
+    - service: notify.second
+      data: {message: "{{ 20 // (states('input_number.divisor') | int) }}"}
+"""))
+        engine.update_state("input_boolean.queued", "on")
+        engine.evaluate_all()
+        original, = engine.due_effects()
+        engine.update_state("input_boolean.demo", "on")
+        engine.update_state("input_number.divisor", "0")
+
+        for _ in range(3):
+            with pytest.raises(ZeroDivisionError):
+                engine.evaluate_all()
+            assert engine.due_effects() == [original]
+
+        engine.update_state("input_number.divisor", "2")
+        engine.evaluate_all()
+        queued, earlier, first, second = engine.due_effects()
+        assert queued == original
+        assert earlier.service == "earlier"
+        assert first.activation_id == second.activation_id
+        assert [first.effect_index, second.effect_index] == [0, 1]
+        assert second.data == {"message": 10}
+
+        engine.evaluate_all()
+        assert engine.due_effects() == [queued, earlier, first, second]
 
     def test_effect_outbox_restores_crash_boundaries_and_retries(self) -> None:
         from intentional.yaml_loader import load_rules_from_string

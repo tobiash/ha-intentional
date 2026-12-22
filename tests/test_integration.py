@@ -1083,11 +1083,11 @@ async def test_tick_loop_records_failure_and_continues(
             raise RuntimeError("synthetic tick failure")
         return original_sync(*args, **kwargs)
 
-    monkeypatch.setattr(intentional, "sync_time_context_into_engine", fail_once)
-
     config_entry.add_to_hass(hass)
-    await hass.config_entries.async_setup(config_entry.entry_id)
+    assert await hass.config_entries.async_setup(config_entry.entry_id)
     runtime = hass.data[DOMAIN][runtime_key(config_entry.entry_id)]
+    # Only inject the fault in the running worker, after startup time sync.
+    monkeypatch.setattr(intentional, "sync_time_context_into_engine", fail_once)
 
     for _ in range(20):
         await asyncio.sleep(0.05)
@@ -1659,3 +1659,31 @@ receivers:
     obligation = coordinator.list_notifications()[0]
     assert obligation["status"] == "planned"
     assert obligation["error_class"] == "CancelledError"
+
+
+async def test_restart_at_night_keeps_acknowledged_effect_activation(
+    hass: HomeAssistant, config_entry: MockConfigEntry, rule_dir: Path, monkeypatch,
+) -> None:
+    from datetime import UTC, datetime
+
+    import custom_components.intentional as integration
+
+    (rule_dir / "01-test.yaml").write_text("""
+- id: nighttime
+  while: {time_of_day: night}
+  effect: {service: notify.test, data: {message: Night}}
+""")
+    monkeypatch.setattr(integration, "dt_util", SimpleNamespace(
+        now=lambda: datetime(2026, 1, 1, 23, 1, tzinfo=UTC),
+        DEFAULT_TIME_ZONE=UTC,
+    ))
+    config_entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(config_entry.entry_id)
+    engine = hass.data[DOMAIN][config_entry.entry_id]
+    [record] = engine.due_effects()
+    assert engine.acknowledge_effect(record.activation_id, record.effect_index)
+    assert await hass.config_entries.async_reload(config_entry.entry_id)
+    restored = hass.data[DOMAIN][config_entry.entry_id]
+    restored.evaluate_all()
+    assert not restored.due_effects()
+    assert restored.list_rule_statuses()["nighttime"]["active"]

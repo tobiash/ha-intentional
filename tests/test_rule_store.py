@@ -48,13 +48,17 @@ def fake_hass():
     return SimpleNamespace(async_add_executor_job=async_add_executor_job)
 
 
+async def _prepare_contents(contents):
+    return contents
+
+
 def _coordinator(store, hass):
     from custom_components.intentional.rule_mutation import RuleMutationCoordinator
 
     async def commit(_contents):
         await hass.services.async_call("intentional", "reload", blocking=True)
 
-    return RuleMutationCoordinator(store, lambda contents: contents, commit)
+    return RuleMutationCoordinator(store, _prepare_contents, commit)
 
 
 def test_read_rule_dir_as_yaml_imports_yaml_files(tmp_path: Path) -> None:
@@ -368,7 +372,7 @@ async def test_manual_reload_waits_for_mutation_prepare_commit_boundary(
     async def commit(contents: str) -> None:
         committed.append(contents)
 
-    coordinator = RuleMutationCoordinator(store, lambda contents: contents, commit)
+    coordinator = RuleMutationCoordinator(store, _prepare_contents, commit)
     mutation_task = asyncio.create_task(
         coordinator.async_mutate_and_reload(
             mutation, expected_generation=store.generation
@@ -668,3 +672,22 @@ async def test_storage_rule_store_patch_replaces_authored_rule_only(monkeypatch,
         "office-lights:light.right",
         "untouched",
     ]
+
+
+async def test_preflight_once_in_executor_for_save_and_commit(monkeypatch, fake_hass):
+    from unittest.mock import AsyncMock
+
+    from custom_components.intentional import rule_store as module
+
+    monkeypatch.setattr(module, "Store", _FakeStore)
+    executor = AsyncMock(wraps=fake_hass.async_add_executor_job)
+    fake_hass.async_add_executor_job = executor
+    store = StorageRuleStore(fake_hass, "entry-1")
+    original = store.snapshot()
+    candidate = "- id: first\n  while: {input_boolean.demo: on}\n  intent: {light.demo: {state: on}}\n"
+    assert await store.async_write(RULE_STORE_FILENAME, candidate) is None
+    assert (await store.async_rules())[0].id == "first"
+    executor.assert_awaited_once_with(module.load_and_preflight_document, candidate)
+    await store.async_restore(original)
+    assert await store.async_rules() == []
+    assert executor.await_count == 2

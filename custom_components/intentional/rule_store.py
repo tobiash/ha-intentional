@@ -45,6 +45,7 @@ class StorageRuleStore:
         )
         self._contents = "[]\n"
         self._history: list[dict[str, Any]] = []
+        self._validated: tuple[str, list[Rule]] | None = None
         self._cached_contents: str | None = None
         self._cached_generation = ""
         self._cached_rules: list[dict[str, Any]] | None = None
@@ -56,17 +57,15 @@ class StorageRuleStore:
         if isinstance(data, dict) and isinstance(data.get("contents"), str):
             self._contents = data["contents"]
             self._history = _valid_history(data.get("history"))
-            rules, _findings = load_and_preflight_document(self._contents)
-            return rules
+            return await self.async_rules()
 
         imported = await self._hass.async_add_executor_job(
             _read_rule_dir_as_yaml,
             rule_dir,
         )
         self._contents = imported or "[]\n"
-        load_and_preflight_document(self._contents)
+        rules = await self.async_rules()
         await self.async_save()
-        rules, _findings = load_and_preflight_document(self._contents)
         return rules
 
     async def async_save(self) -> None:
@@ -124,7 +123,7 @@ class StorageRuleStore:
         if filename != RULE_STORE_FILENAME:
             return f"Storage-backed rules must be written as {RULE_STORE_FILENAME}"
         try:
-            load_and_preflight_document(contents)
+            await self.async_preflight(contents)
         except RuleLoadError as err:
             return f"Rule validation failed: {err}"
         if contents == self._contents:
@@ -169,7 +168,7 @@ class StorageRuleStore:
         if "error" in updated:
             return updated
         try:
-            load_and_preflight_document(updated["contents"])
+            await self.async_preflight(updated["contents"])
         except RuleLoadError as err:
             return {"error": "validation_failed", "message": str(err)}
         if updated["contents"] == self._contents:
@@ -214,7 +213,7 @@ class StorageRuleStore:
             return {"error": "history_not_found"}
         contents = record["contents"]
         try:
-            load_and_preflight_document(contents)
+            await self.async_preflight(contents)
         except RuleLoadError as err:
             return {"error": "validation_failed", "message": str(err)}
         self._record_history(reason or f"rollback:{generation}")
@@ -282,7 +281,7 @@ class StorageRuleStore:
         if updated is None:
             return {"error": "not_found"}
         try:
-            load_and_preflight_document(updated)
+            await self.async_preflight(updated)
         except RuleLoadError as err:
             return {"error": "validation_failed", "message": str(err)}
         if updated == self._contents:
@@ -302,7 +301,18 @@ class StorageRuleStore:
 
     async def async_rules(self) -> list[Rule]:
         """Return completely validated stored rules."""
-        rules, _findings = load_and_preflight_document(self._contents)
+        return await self.async_preflight(self._contents)
+
+    async def async_preflight(self, contents: str) -> list[Rule]:
+        """Reuse the read-only Rule definitions across validation and commit.
+
+        Key by exact contents so restore, deletion and failed writes cannot
+        accidentally apply the previous candidate to a different generation.
+        """
+        if self._validated is not None and self._validated[0] == contents:
+            return self._validated[1]
+        rules, _ = await self._hass.async_add_executor_job(load_and_preflight_document, contents)
+        self._validated = contents, rules
         return rules
 
     def _record_history(self, reason: str) -> None:

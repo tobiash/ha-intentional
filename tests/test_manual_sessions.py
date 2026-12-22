@@ -1,11 +1,27 @@
 """Natural manual control: dismiss this activation versus hold future ones."""
 
+from types import SimpleNamespace
+
 import pytest
 
 from intentional.engine import Engine
+from intentional.ha_adapter import sync_state_object_into_engine
 from intentional.intent import Authority
 from intentional.target_policy import TargetPolicy
 from intentional.yaml_loader import Rule, load_rules_from_string
+
+_VACANCY_RULES = """
+targets:
+  light.test:
+    manual_override:
+      resume: until_vacant
+      vacancy_entity: binary_sensor.presence
+      vacancy_for: 30s
+rules:
+  - id: evening
+    while: {schedule.evening: on}
+    intent: {light.test: {state: on}}
+"""
 
 
 def setup():
@@ -94,6 +110,57 @@ def test_session_dismissals_survive_reload_and_restart():
     restored.clear_user_intents("light.test")
     assert restored.resolve("light.test").value["state"] == "on"
     assert restored.dismissed_rule_ids("light.test") == []
+
+
+@pytest.mark.parametrize("availability", ["unknown", "unavailable"])
+def test_vacancy_confirmation_restarts_after_invalid_ha_state(availability):
+    engine = Engine(clock_fn=lambda: 0)
+    engine.load_rules(load_rules_from_string(_VACANCY_RULES))
+    sensor = SimpleNamespace(entity_id="binary_sensor.presence", state="off", attributes={})
+    sync_state_object_into_engine(engine, sensor)
+    manual = engine.emit_manual_intent("light.test", {"state": "off"})
+    engine.evaluate_all()
+
+    engine.advance_clock(10_000)
+    sensor.state = availability
+    sync_state_object_into_engine(engine, sensor)
+    engine.evaluate_all()
+    engine.advance_clock(20_000)
+    engine.evaluate_all()
+    assert engine.list_active_user_intents("light.test") == [manual]
+
+    sensor.state = "off"
+    sync_state_object_into_engine(engine, sensor)
+    engine.evaluate_all()
+    engine.advance_clock(29_999)
+    engine.evaluate_all()
+    assert engine.list_active_user_intents("light.test") == [manual]
+    engine.advance_clock(1)
+    engine.evaluate_all()
+    assert not engine.list_active_user_intents("light.test")
+
+
+@pytest.mark.parametrize("schedule_fired_before_reload", [True, False])
+def test_vacancy_release_sees_schedule_demand_after_reload(schedule_fired_before_reload):
+    engine = Engine(clock_fn=lambda: 0)
+    rules = load_rules_from_string(_VACANCY_RULES)
+    engine.load_rules(rules)
+    engine.update_state("binary_sensor.presence", "off")
+    engine.update_state("schedule.evening", "on" if schedule_fired_before_reload else "off")
+    engine.evaluate_all()
+    manual = engine.emit_manual_intent("light.test", {"state": "off"})
+    engine.evaluate_all()
+
+    engine.advance_clock(30_000)
+    engine.load_rules(rules)
+    engine.update_state("schedule.evening", "on")
+    engine.evaluate_all()
+    assert engine.list_active_user_intents("light.test") == [manual]
+    assert engine.resolve("light.test").value == {"state": "off"}
+
+    engine.update_state("schedule.evening", "off")
+    engine.evaluate_all()
+    assert not engine.list_active_user_intents("light.test")
 
 
 def test_timed_hold_survives_restart_with_original_deadline():
