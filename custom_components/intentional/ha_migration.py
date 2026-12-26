@@ -105,13 +105,15 @@ def _convert_trigger(trigger: Any) -> tuple[dict[str, Any], str | None, dict[str
     platform = trigger.get("platform", trigger.get("trigger"))
     if platform not in ("state", "numeric_state"):
         raise ValueError(f"Trigger platform {platform!r} is not supported")
-    common = {"platform", "trigger", "entity_id", "for", "id"}
+    common = {"platform", "trigger", "entity_id", "for", "id", "alias", "enabled"}
     platform_fields = {"to"} if platform == "state" else {"above", "below"}
     if ("platform" in trigger and "trigger" in trigger) or set(trigger) - (common | platform_fields):
         raise ValueError(
             "Unsupported trigger options (including edge filters, attributes, templates, "
             "and per-trigger enablement)"
         )
+    if trigger.get("enabled", True) is not True:
+        raise ValueError("Unsupported trigger options: enabled must be literal true when specified")
     entities = _entity_ids(trigger.get("entity_id"))
     if len(entities) != 1:
         raise ValueError("Triggers require exactly one explicit entity_id")

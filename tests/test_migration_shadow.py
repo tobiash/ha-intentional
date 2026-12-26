@@ -157,6 +157,8 @@ async def test_absolute_brightness_uses_recorded_attribute(history):
         {"trigger": "state", "to": "on", "not_from": "off"},
         {"trigger": "state", "to": "on", "not_to": ["unavailable", "unknown"]},
         {"trigger": "state", "to": "on", "enabled": False},
+        {"trigger": "state", "to": "on", "enabled": "true"},
+        {"trigger": "state", "to": "on", "enabled": 1},
         {"trigger": "numeric_state", "above": 5, "value_template": "5"},
         {"trigger": "numeric_state", "above": 5, "attribute": "brightness"},
     ],
@@ -175,3 +177,25 @@ async def test_shadow_refuses_trigger_options_that_converter_cannot_preserve(his
     assert "Unsupported trigger options" in proposal["diagnostics"][0]["message"]
     with pytest.raises(ReplayInputError, match="unsupported"):
         await shadow(proposal, replay(history)[0])
+
+
+@pytest.mark.parametrize(
+    "metadata",
+    [{"alias": "Hall motion"}, {"enabled": True}, {"alias": "Hall motion", "enabled": True}],
+)
+async def test_harmless_trigger_metadata_preserves_proposal_and_shadow(proposal, history, metadata):
+    annotated = convert_automation(
+        {
+            "id": "Hall Lights",
+            "triggers": [
+                {"trigger": "state", "entity_id": "binary_sensor.hall", "to": "on", **metadata}
+            ],
+            "actions": [{"action": "light.turn_on", "target": {"entity_id": "light.hall"}}],
+        },
+        source_entity_id="automation.hall_lights",
+    )
+    assert annotated["supported"] is True
+    assert annotated["yaml"] == proposal["yaml"]
+    assert annotated["starter_timeline"] == proposal["starter_timeline"]
+    report = await shadow(annotated, replay(history)[0])
+    assert report["sample_counts"] == {"coalesced_match": 1, "divergence": 1}
