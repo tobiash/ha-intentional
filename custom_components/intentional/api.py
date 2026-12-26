@@ -70,6 +70,7 @@ import logging
 import math
 import time
 from collections.abc import Callable
+from dataclasses import replace
 from datetime import UTC, datetime
 from functools import partial
 from typing import Any
@@ -92,6 +93,7 @@ from ._engine.alerting.policy import (  # noqa: TID252
     receiver_destinations,
 )
 from ._engine.engine import Engine  # noqa: TID252
+from ._engine.ha_adapter import sync_state_object_into_engine  # noqa: TID252
 from ._engine.projection import (  # noqa: TID252
     dashboard_cards,
     explain_card,
@@ -107,6 +109,8 @@ from ._engine.reconciliation import (  # noqa: TID252
 from ._engine.runtime import TickRuntime, runtime_key  # noqa: TID252
 from ._engine.schema import dsl_schema  # noqa: TID252
 from ._engine.simulation import (  # noqa: TID252
+    MAX_PROJECTED_TARGETS,
+    MAX_SELECTOR_MEMBERSHIPS,
     _simulation_selector_resolver,
     simulate_timeline,
     validate_preview_horizons,
@@ -132,6 +136,7 @@ from .document_validation import (  # noqa: TID252
 from .guided_fields import guided_rule_fields  # noqa: TID252
 from .ha_migration import MAX_SOURCE_BYTES, convert_automation, source_fingerprint  # noqa: TID252
 from .repair_advisor import repair_spans
+from .selector_ingest import ha_selector_planner
 
 MAX_MIGRATION_AUTOMATIONS = 500
 from .lifecycle_writer import LifecycleWriter, lifecycle_writer_key  # noqa: TID252
@@ -1240,10 +1245,21 @@ class IntentionalPreviewView(HomeAssistantView):
                 horizons = validate_preview_horizons(horizons)
             except ValueError as err:
                 return _error(str(err), "bad_request", 400)
-        engine, error = _preview_engine(hass, data, isolate=horizons is not None)
+        memberships = [] if horizons is not None else None
+        try:
+            engine, error = _preview_engine(
+                hass, data, memberships=memberships,
+                is_admin=lambda: request["hass_user"].is_admin,
+            )
+        except PermissionError:
+            return _error("Selector horizon preview requires administrator access", "forbidden", 403)
+        except (TypeError, ValueError) as err:
+            return _error(str(err), "bad_request", 400)
         if error is not None:
             return error
         assert engine is not None
+        if horizons is not None and len(engine.list_active_targets()) > MAX_PROJECTED_TARGETS:
+            return _error(f"Preview may project at most {MAX_PROJECTED_TARGETS} Targets", "bad_request", 400)
         response = {
                 "valid": True,
                 "preview": preview_targets(
@@ -1258,9 +1274,11 @@ class IntentionalPreviewView(HomeAssistantView):
                 timeline.append({"advance_ms": horizon - previous})
                 previous = horizon
             try:
-                steps = await simulate_timeline(engine, timeline)
+                steps = await simulate_timeline(engine, timeline, selector_memberships=memberships)
             except (TypeError, ValueError) as err:
                 return _error(str(err), "bad_request", 400)
+            if memberships:
+                response["selector_membership"] = "current_snapshot"
             response["phases"] = [
                 {
                     "horizon_ms": horizon,
@@ -2576,8 +2594,54 @@ async def _rule_document_response(hass: HomeAssistant, store: StorageRuleStore) 
     return response
 
 
+def _seed_preview_selectors(
+    hass: HomeAssistant, engine: Engine, memberships: list[dict[str, Any]],
+    is_admin: Callable[[], bool],
+) -> None:
+    """Freeze registry membership before evaluating any preview horizon."""
+    filters = ("domain", "area", "label", "device", "entity", "purpose")
+    selectors = {}
+    common_exclusions: dict[tuple[Any, ...], set[str]] = {}
+    for rule in engine.loaded_rules():
+        for selector in (
+            *rule.intent_selectors,
+            *rule.observe_selectors,
+            *(group.selector for group in rule.observation_groups),
+            *(group.selector for group in rule.hold_observation_groups),
+            *(group.selector for group in rule.hold_until_observation_groups),
+        ):
+            if not selectors and not is_admin():
+                raise PermissionError
+            key = tuple(getattr(selector, field, None) for field in filters)
+            selectors[key] = selector
+            common_exclusions.setdefault(key, set(selector.exclude)).intersection_update(selector.exclude)
+            if len(selectors) > MAX_SELECTOR_MEMBERSHIPS:
+                raise ValueError(f"Preview allows at most {MAX_SELECTOR_MEMBERSHIPS} selector memberships")
+    if not selectors:
+        return
+    planner = ha_selector_planner(hass)
+    total = 0
+    entities = set()
+    for key, selector in selectors.items():
+        # The simulation resolver applies each declaration's exclusions separately.
+        targets = planner.resolve(replace(selector, exclude=()))
+        total += len(targets)
+        if total > MAX_PROJECTED_TARGETS:
+            raise ValueError(f"Preview selector memberships may expand to at most {MAX_PROJECTED_TARGETS} Targets")
+        memberships.append({
+            "selector": {field: value for field, value in zip(filters, key, strict=True) if value is not None},
+            "targets": targets,
+        })
+        entities.update(target for target in targets if target not in common_exclusions[key])
+    engine.set_selector_resolver(_simulation_selector_resolver(engine, memberships))
+    for entity_id in sorted(entities):
+        if (state := hass.states.get(entity_id)) is not None:
+            sync_state_object_into_engine(engine, state)
+
+
 def _preview_engine(
-    hass: HomeAssistant, data: dict[str, Any], *, isolate: bool = False
+    hass: HomeAssistant, data: dict[str, Any], *, memberships: list[dict[str, Any]] | None,
+    is_admin: Callable[[], bool],
 ) -> tuple[Any | None, web.Response | None]:
     contents = data.get("contents")
     state_overrides = data.get("state_overrides", {})
@@ -2596,6 +2660,8 @@ def _preview_engine(
                     entity_id, _sep, field = key.rpartition(".")
                     engine.update_state(entity_id, value, field=field)
         engine.load_rules(rules)
+        if memberships is not None:
+            _seed_preview_selectors(hass, engine, memberships, is_admin)
         for key, value in state_overrides.items():
             if not isinstance(key, str) or "." not in key:
                 continue
@@ -2608,17 +2674,17 @@ def _preview_engine(
         engine = _engine_for(hass)
         if engine is None:
             return None, _error("Integration not configured", "not_configured", 503)
-        if isolate:
+        if memberships is not None:
             source = engine
             engine = Engine(
                 clock_fn=lambda: source.now_ms(),
-                selector_resolver=getattr(source, "_selector_resolver", lambda _selector: []),
             )
             engine.load_rules(source.loaded_rules(), target_policies=source.target_policies())
             for key, value in source.state.items():
                 if isinstance(key, str) and "." in key:
                     entity_id, _sep, field = key.rpartition(".")
                     engine.update_state(entity_id, value, field=field)
+            _seed_preview_selectors(hass, engine, memberships, is_admin)
             engine.import_lifecycle_records(source.export_lifecycle_records())
             engine.evaluate_all()
     return engine, None

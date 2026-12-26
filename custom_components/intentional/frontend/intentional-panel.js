@@ -2642,7 +2642,7 @@ class IntentionalPanel extends HTMLElement {
           `<section><h3>${escapeHtml(id)} · ${escapeHtml(target)}</h3>${fields(changes, "Not configured")}</section>`).join("")}</details>` : ""}
       ${effects ? `<details data-key="review-effects"><summary>Simulated candidate effects (${impact.effects.length})</summary><ul>${effects}</ul></details>` : ""}
       ${impact.actualUnknown ? '<p class="muted">Some actual values are unavailable for drift comparison.</p>' : ""}
-      <p class="muted">Fresh evaluation omits live selector expansion, timer history, overrides and policies. Live effect delivery and candidate modifier attribution are unknown.${modifierChanges == null ? " Configured modifiers could not be compared." : ""}</p>
+      <p class="muted">${preview.selector_membership === "current_snapshot" ? "Selectors use current membership at every horizon. " : ""}Fresh evaluation starts without live timer history or overrides. Live effect delivery and candidate modifier attribution are unknown.${modifierChanges == null ? " Configured modifiers could not be compared." : ""}</p>
       </div>
       <details data-key="preview"><summary>Technical details</summary><pre>${escapeHtml(JSON.stringify(preview, null, 2))}</pre></details>`;
   }

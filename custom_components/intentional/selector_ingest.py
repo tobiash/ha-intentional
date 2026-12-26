@@ -4,7 +4,10 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from homeassistant.core import HomeAssistant
 
 
 @dataclass(frozen=True)
@@ -280,3 +283,29 @@ def _purpose_matches(entity_id: str, purpose: str, entry: Any, metadata: dict[st
     original = getattr(entry, "original_device_class", None) if entry is not None else None
     fallback = (metadata or {}).get("device_class")
     return (effective or original or fallback) == device_class
+
+
+def ha_selector_planner(hass: HomeAssistant) -> SelectorMembershipPlanner:
+    """Create an independent planner using current Home Assistant metadata."""
+    from homeassistant.helpers import device_registry as dr
+    from homeassistant.helpers import entity_registry as er
+
+    entity_registry = er.async_get(hass)
+    device_registry = dr.async_get(hass)
+
+    def _entry_area(entry: Any) -> str | None:
+        if entry.area_id is not None:
+            return entry.area_id
+        if entry.device_id is None:
+            return None
+        device = device_registry.async_get(entry.device_id)
+        return device.area_id if device is not None else None
+
+    return SelectorMembershipPlanner(
+        lambda: entity_registry.entities.values(),
+        area_for_entry=_entry_area,
+        state_entity_ids=lambda: (state.entity_id for state in hass.states.async_all()),
+        state_metadata=lambda entity_id: (
+            dict(state.attributes) if (state := hass.states.get(entity_id)) is not None else None
+        ),
+    )
