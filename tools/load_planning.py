@@ -11,6 +11,11 @@ from decimal import Decimal
 from itertools import combinations
 from pathlib import Path
 
+if __package__:
+    from .entity_ids import valid_entity_id
+else:
+    from entity_ids import valid_entity_id
+
 MAX_SLOTS = 48
 MAX_LOADS = 8
 MAX_STEPS = 250_000
@@ -21,8 +26,6 @@ CLOCK_TIMESTAMP = re.compile(
     r"(?::[0-9]{2}(?:\.[0-9]{1,6})?)?(?:Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])"
 )
 # Match Home Assistant's slug grammar and maximum state entity ID length offline.
-ENTITY_ID = re.compile(r"(?!.+__)(?!_)[\da-z_]+(?<!_)\.(?!_)[\da-z_]+(?<!_)")
-MAX_ENTITY_ID_LENGTH = 255
 
 
 class PlanningError(ValueError):
@@ -126,11 +129,7 @@ def parse_problem(value):
         label = f"loads[{index}]"
         item = record(item, "entity_id power_w duration earliest deadline contiguous noisy", label)
         entity_id = item["entity_id"]
-        if (
-            not isinstance(entity_id, str)
-            or len(entity_id) > MAX_ENTITY_ID_LENGTH
-            or not ENTITY_ID.fullmatch(entity_id)
-        ):
+        if not valid_entity_id(entity_id):
             raise PlanningError(f"{label}.entity_id must be a Home Assistant entity ID")
         if entity_id in seen:
             raise PlanningError(f"duplicate entity_id {entity_id}")

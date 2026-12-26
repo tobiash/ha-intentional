@@ -17,8 +17,12 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from intentional.simulation import MAX_ACTUAL_STATES_PER_STEP, validate_simulation_input
 
+if __package__:
+    from .entity_ids import valid_entity_id
+else:
+    from entity_ids import valid_entity_id
+
 MAX_BYTES = 8 * 1024 * 1024
-ENTITY = re.compile(r"[a-z0-9_]+\.[a-z0-9_]+", re.ASCII)
 ATTRIBUTE = re.compile(r"[a-z][a-z0-9_]{0,63}", re.ASCII)
 RESERVED = {"state", "changed", "triggered", "user_id", "context", "availability"}
 
@@ -212,7 +216,7 @@ def main():
     args = cli.parse_args()
     try:
         if len(args.entity) > MAX_ACTUAL_STATES_PER_STEP or not all(
-            len(entity) <= 255 and ENTITY.fullmatch(entity) for entity in args.entity
+            valid_entity_id(entity, ascii_only=True) for entity in args.entity
         ):
             raise CaptureError("Select up to 100 valid entity IDs.")
         allowlist = {entity: set() for entity in args.entity}
