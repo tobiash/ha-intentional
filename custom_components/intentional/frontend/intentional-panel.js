@@ -122,12 +122,17 @@ class IntentionalPanel extends HTMLElement {
     clearTimeout(this._worldRefreshTimer);
     clearTimeout(this._validateTimer);
     this._worldRefreshTimer = null;
+    this._activity = null;
     this._detached = true;
   }
 
   set hass(hass) {
     const previous = this._hass;
     this._hass = hass;
+    if (previous?.user?.id !== hass?.user?.id || previous?.user?.is_admin !== hass?.user?.is_admin) {
+      this._activity = null;
+      if (this._screen === "devices") this._render();
+    }
     if (!this._loaded && hass) {
       this._loaded = true;
       this._load();
@@ -1271,11 +1276,94 @@ class IntentionalPanel extends HTMLElement {
     </section>`;
   }
 
+  _activityAllowed() {
+    return this._workspace === "intent" && this._screen === "devices"
+      && this._hass?.user?.is_admin === true;
+  }
+
+  _openActivity(target) {
+    if (!this._activityAllowed()) return;
+    this._activity = { target, hours: "24", entryTarget: target };
+    void this._loadActivity(target, "24");
+  }
+
+  async _loadActivity(target, hours) {
+    if (!this._activityAllowed() || !this._activity) return;
+    const previous = this._activity;
+    const snapshot = previous.appliedTarget === target && previous.appliedHours === hours
+      ? previous.snapshot : null;
+    const activity = {
+      ...previous, target, hours, appliedTarget: target, appliedHours: hours,
+      snapshot, loading: true, error: "",
+    };
+    this._activity = activity;
+    this._render();
+    const params = new URLSearchParams({ limit: String(ACTIVITY_LIMIT) });
+    if (target) params.set("target", target);
+    if (hours) params.set("since_ms", String(Date.now() - Number(hours) * 3600000));
+    const current = () => this._activity === activity && this._activityAllowed() && !this._detached;
+    try {
+      const result = await this._api("GET", `decision_log?${params}`);
+      if (!current()) return;
+      if (!Array.isArray(result?.events) || !Number.isInteger(result.capacity)
+          || typeof result.persistent !== "boolean") throw new Error("Invalid decision log response");
+      activity.snapshot = {
+        events: result.events,
+        capacity: result.capacity,
+        persistent: result.persistent,
+        loadedAt: Date.now(),
+      };
+    } catch (error) {
+      if (!current()) return;
+      if ([401, 403].includes(Number(error.status))) {
+        activity.snapshot = null;
+        activity.error = "Activity requires Home Assistant administrator access.";
+      } else {
+        activity.error = error.status === 503 ? "Activity is unavailable while Intentional is unloaded."
+          : "Could not load activity. Check the entity ID or try again.";
+      }
+    } finally {
+      if (current()) {
+        activity.loading = false;
+        this._render();
+      }
+    }
+  }
+
+  _renderActivity() {
+    const { target, hours, appliedTarget, appliedHours, snapshot, loading, error } = this._activity;
+    return `<section class="overview device-explorer activity">
+      <button class="secondary" data-action="close-activity">Back to devices</button>
+      <h1>Device activity</h1>
+      <form class="activity-filters">
+        <label>Target entity ID
+          <input name="target" placeholder="All devices" maxlength="255"
+            pattern="[a-z0-9_]+[.][a-z0-9_]+" value="${escapeHtml(target)}">
+        </label>
+        <label>Time range <select name="hours">${[...ACTIVITY_RANGES].map(([value, label]) =>
+          `<option value="${value}" ${hours === value ? "selected" : ""}>${label}</option>`).join("")}</select></label>
+        <button class="secondary" type="submit">Update activity</button>
+      </form>
+      <p role="status">${loading ? "Loading activity…" : snapshot ?
+        `${snapshot.events.length} recorded events · Loaded ${escapeHtml(formatMsTimestamp(snapshot.loadedAt))}` : ""}</p>
+      ${error ? `<p role="alert">${error}${snapshot ? " Showing the previous results." : ""}</p>` : ""}
+      ${snapshot ? `<p class="muted">Results for ${escapeHtml(appliedTarget || "all devices")} ·
+        ${ACTIVITY_RANGES.get(appliedHours)}</p>
+        <p class="muted">Keeps up to ${snapshot.capacity} events across all targets.
+        ${snapshot.persistent ? "Local persistence is enabled." : "History resets when Intentional unloads."}</p>
+        ${snapshot.events.length >= ACTIVITY_LIMIT ? `<p>Showing the newest ${ACTIVITY_LIMIT} matches. Older matches may be omitted. Narrow the time range or target.</p>` : ""}
+        ${snapshot.events.length ? `<ol class="activity-events">${snapshot.events.map(renderActivityEvent).join("")}</ol>`
+          : "<p>No recorded activity matches these filters.</p>"}` : ""}
+    </section>`;
+  }
+
   _renderDevices() {
+    if (this._activity) return this._renderActivity();
     const groups = buildDeviceGroups(this._world || {}, this._ledgerRules(), this._hass || {}, this._deviceSearch);
     return `<section class="overview device-explorer">
       <button class="secondary" data-action="devices-overview">All rules</button>
       <h1>Devices</h1>
+      ${this._activityAllowed() ? '<p><button class="secondary" data-action="open-activity">All device activity</button></p>' : ""}
       <label for="device-search">Search devices or entities</label>
       <input id="device-search" type="search" value="${escapeHtml(this._deviceSearch)}">
       ${this._worldError ? `<p role="status">${this._world ? "Showing the last Intentional snapshot." : "Intentional live status unavailable."} <button class="secondary" data-action="refresh-world">Retry live status</button></p>` : ""}
@@ -1339,6 +1427,8 @@ class IntentionalPanel extends HTMLElement {
         return `<li><span>${this._ruleLink(rule.id)} · ${escapeHtml(status || "Status unavailable")}${suppliesField ? " · Contributing" : ""}${wait == null ? "" : ` · Starts ${formatRemaining(wait)} if conditions hold`}${hold?.remaining_ms == null ? "" : ` · Hold ends ${formatRemaining(hold.remaining_ms)}`}</span></li>`;
       }).join("")}</ul>` : ""}
       ${timers.length ? `<h3>Timers</h3><ul class="evidence-list">${timers.join("")}</ul>` : ""}
+      ${this._activityAllowed() ? `<button class="link-button" data-action="open-activity" data-target="${escapeHtml(id)}"
+        aria-label="Activity for ${escapeHtml(id)}">Activity</button>` : ""}
       ${id.includes(".") ? `<button class="link-button" data-action="open-entity" data-entity-id="${escapeHtml(id)}" data-focus-key="device-ha:${escapeHtml(id)}">Open in Home Assistant</button>` : ""}
     </details>`;
   }
@@ -2203,7 +2293,8 @@ class IntentionalPanel extends HTMLElement {
 
   _render({ replaceEditor = false } = {}) {
     if (!this.shadowRoot) return;
-    const viewKey = [this._workspace, this._screen, this._editorMode, this._selectedRuleId, this._selectedAlertId].join("|");
+    if (!this._activityAllowed()) this._activity = null;
+    const viewKey = [Boolean(this._activity), this._workspace, this._screen, this._editorMode, this._selectedRuleId, this._selectedAlertId].join("|");
     const sameView = viewKey === this._renderedViewKey;
     const preserveEditor = sameView && !replaceEditor && this._workspace === "intent" && this._screen === "edit" && Boolean(this.shadowRoot.querySelector("[data-editor-region]"));
     const version = this._health?.version ? `v${this._health.version}` : "";
@@ -2262,6 +2353,15 @@ class IntentionalPanel extends HTMLElement {
   _bindEvents(preserveEditor = false) {
     this._bindEntityPicker(preserveEditor);
     const listen = (node, event, callback) => { if (node) node[`on${event}`] = callback; };
+    const activityFilters = this.shadowRoot.querySelector(".activity-filters");
+    listen(activityFilters, "input", () => {
+      this._activity.target = activityFilters.elements.target.value;
+      this._activity.hours = activityFilters.elements.hours.value;
+    });
+    listen(activityFilters, "submit", event => {
+      event.preventDefault();
+      void this._loadActivity(activityFilters.elements.target.value, activityFilters.elements.hours.value);
+    });
     listen(this.shadowRoot.querySelector("#device-search"), "input", event => { this._deviceSearch = event.target.value; this._render(); });
     listen(this.shadowRoot.querySelector('[data-rule-search]'), "input", event => { this._ruleSearch = event.target.value; this._render(); });
     listen(this.shadowRoot.querySelector('[data-rule-phase]'), "change", event => { this._rulePhaseFilter = event.target.value; this._render(); });
@@ -2522,6 +2622,20 @@ class IntentionalPanel extends HTMLElement {
       this._render();
     }
     if (action === "continue-draft") { this._screen = "edit"; this._render(); }
+    if (action === "open-activity") {
+      this._openActivity(button.dataset.target || "");
+      return;
+    }
+    if (action === "close-activity") {
+      const target = this._activity.entryTarget;
+      this._activity = null;
+      this._render();
+      const entry = [...this.shadowRoot.querySelectorAll('[data-action="open-activity"]')]
+        .find(node => (node.dataset.target || "") === target);
+      if (entry?.closest("details")) entry.closest("details").open = true;
+      entry?.focus();
+      return;
+    }
     if (action === "show-devices") {
       this._devicesOverviewReturn = this._captureDeviceNavigation(button);
       this._screen = "devices";
@@ -3868,6 +3982,54 @@ function renderDetailValues(values, formatter = String) {
   return `<dl class="detail-values">${values.filter(([, value]) => value != null).map(([label, value]) => `<div><dt>${escapeHtml(label)}</dt><dd>${escapeHtml(formatter(value))}</dd></div>`).join("") || `<div class="muted">No timestamps available.</div>`}</dl>`;
 }
 
+const ACTIVITY_LIMIT = 500;
+const ACTIVITY_RANGES = new Map([
+  ["1", "Last hour"], ["24", "Last 24 hours"], ["168", "Last 7 days"],
+  ["720", "Last 30 days"], ["", "All retained activity"],
+]);
+
+const ACTIVITY_ACTIONS = new Map([
+  ["cause_changed", "Primary control changed"],
+  ["cause_released", "Primary control ended"],
+  ["manual_override", "Manual override captured"],
+  ["manual_cleared", "Manual override cleared"],
+  ["service_applied", "Home Assistant accepted the service call"],
+  ["service_failed", "Service call failed"],
+  ["service_denied_target_policy", "Target policy blocked the service call"],
+  ["service_target_policy_recovered", "Target policy allowed service calls to resume"],
+  ["withdraw_skipped_target_policy", "Target policy skipped withdrawal"],
+  ["withdraw_cancelled_user_change", "A user change cancelled withdrawal"],
+]);
+const ACTIVITY_WITHDRAWAL_ACTIONS = new Map([
+  ["service_applied", "Home Assistant accepted the withdrawal call"],
+  ["service_failed", "Withdrawal call failed"],
+  ["service_denied_target_policy", "Target policy blocked withdrawal"],
+  ["service_target_policy_recovered", "Target policy allowed withdrawal to resume"],
+]);
+const ACTIVITY_REASONS = new Map([
+  ["observe_only", "Target policy allows observation only"],
+  ["field_not_allowed", "Target policy disallows a field"],
+  ["automatic_state_forbidden", "Target policy disallows the automatic state"],
+  ["user_authority_required", "Target policy requires user authority"],
+  ["target_unavailable", "Target was unavailable"],
+  ["max_retries_exhausted", "Retry limit reached"],
+]);
+
+function renderActivityEvent(event) {
+  const withdrawal = event.withdraw === true;
+  const action = (withdrawal ? ACTIVITY_WITHDRAWAL_ACTIONS.get(event.kind) : null)
+    || ACTIVITY_ACTIONS.get(event.kind) || "Unrecognized activity";
+  const reason = ACTIVITY_REASONS.get(event.policy_code);
+  const source = event.source === "manual" ? "Manual control"
+    : event.source === "rule" && event.rule_id ? `Rule ${event.rule_id}` : null;
+  const cause = event.kind === "manual_override" || event.kind === "manual_cleared" ? ""
+    : source ? `${withdrawal || event.kind === "cause_released" ? "Previous" : "Recorded"} primary cause · ${source}`
+      : "Primary cause unknown";
+  return `<li><strong>${escapeHtml(action)}</strong> ·
+    <span>${escapeHtml(event.target)}</span> · <span>${escapeHtml(formatMsTimestamp(event.timestamp_ms))}</span>
+    ${cause || reason ? `<div class="muted">${escapeHtml([cause, reason].filter(Boolean).join(" · "))}</div>` : ""}</li>`;
+}
+
 function formatMsTimestamp(value) {
   if (value == null) return "Unavailable";
   const date = new Date(Number(value));
@@ -4045,6 +4207,11 @@ const styles = `
   .history-item span { display: block; color: var(--secondary-text-color); font-size: 12px; }
   .empty-state { min-height: 320px; display: grid; place-content: center; text-align: center; }
   .device-entry { margin-bottom: 12px; }
+  .activity-filters { display: flex; flex-wrap: wrap; align-items: end; gap: 8px; }
+  .activity-filters label { display: grid; gap: 4px; max-width: 100%; }
+  .activity-filters input, .activity-filters select { max-width: 100%; }
+  .activity-events { padding-inline-start: 1.5rem; overflow-wrap: anywhere; }
+  .activity-events li { margin-block: 8px; }
   .device-explorer > h1 { margin-block: 12px; }
   .device-explorer > label { display: block; font-weight: 600; }
   .device-explorer > input { width: min(100%, 32rem); margin-block: 4px 12px; }

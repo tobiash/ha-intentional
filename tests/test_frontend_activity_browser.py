@@ -1,0 +1,109 @@
+"""Browser coverage for the admin-only device activity timeline."""
+
+import pytest
+
+from tests.test_frontend_browser import CHROMIUM
+from tests.test_frontend_browser import page as browser_page
+
+page = browser_page
+pytestmark = pytest.mark.skipif(not CHROMIUM, reason="system Chromium is required")
+
+
+@pytest.fixture
+def devices(page):
+    page.evaluate("""() => {
+      const original = api;
+      window.activityRequests = [];
+      window.activityResponse = () => ({
+        count: 4, capacity: 1024, persistent: false,
+        events: [
+          {kind: 'manual_override', source: 'manual'},
+          {kind: 'service_denied_target_policy', policy_code: 'observe_only'},
+          {kind: 'service_applied', withdraw: true, source: 'rule', rule_id: '<old-rule>'},
+          {kind: 'withdraw_cancelled_user_change', withdraw: true},
+        ].map((event, index) => ({timestamp_ms: Date.now() - index, target: 'light.desk',
+          private_value: 'sensitive payload', ...event})),
+      });
+      window.api = (method, path, body) => {
+        if (!path.startsWith('decision_log?')) return original(method, path, body);
+        activityRequests.push(Object.fromEntries(new URLSearchParams(path.split('?')[1])));
+        return activityResponse();
+      };
+      panel.hass = {...hass, user: {id: 'admin', is_admin: true}};
+    }""")
+    page.get_by_role("button", name="Browse devices").click()
+
+
+def test_filters_and_historical_explanations(page, devices):
+    assert page.evaluate("activityRequests") == []
+    page.get_by_role("button", name="All device activity").click()
+    page.get_by_text("Manual override captured", exact=True).wait_for()
+    assert page.get_by_text("Target policy allows observation only", exact=False).is_visible()
+    assert page.get_by_text("Previous primary cause · Rule <old-rule>").is_visible()
+    assert page.get_by_text("A user change cancelled withdrawal").is_visible()
+    assert page.get_by_text("sensitive payload").count() == 0
+    assert "since_ms" in page.evaluate("activityRequests[0]")
+    assert "target" not in page.evaluate("activityRequests[0]")
+
+    page.get_by_role("textbox", name="Target entity ID").fill("light.retired")
+    page.get_by_label("Time range").select_option("")
+    page.evaluate("window.activityResponse = () => ({count: 0, capacity: 1024, persistent: true, events: []})")
+    page.get_by_role("button", name="Update activity").click()
+    page.get_by_text("No recorded activity matches these filters.").wait_for()
+    assert page.evaluate("activityRequests.at(-1)") == {"target": "light.retired", "limit": "500"}
+
+    page.get_by_role("button", name="Back to devices").click()
+    page.locator("summary").get_by_text("Desk lamp", exact=True).click()
+    entry = page.get_by_role("button", name="Activity for light.desk")
+    entry.click()
+    page.get_by_text("No recorded activity matches these filters.").wait_for()
+    assert page.evaluate("activityRequests.at(-1).target") == "light.desk"
+    page.get_by_role("button", name="Back to devices").click()
+    assert entry.evaluate("node => node.getRootNode().activeElement === node")
+
+
+def test_failed_refresh_and_permission_changes(page, devices):
+    page.get_by_role("button", name="All device activity").click()
+    page.get_by_text("Manual override captured", exact=True).wait_for()
+    page.evaluate("() => { window.activityResponse = () => Promise.reject({status: 503, message: 'private error'}); }")
+    page.get_by_role("button", name="Update activity").click()
+    page.get_by_role("alert").get_by_text("Showing the previous results.", exact=False).wait_for()
+    assert page.get_by_text("private error").count() == 0
+
+    page.evaluate("() => { window.activityResponse = () => Promise.reject({status: 403}); }")
+    page.get_by_role("button", name="Update activity").click()
+    page.get_by_role("alert").get_by_text("administrator access", exact=False).wait_for()
+    assert page.get_by_text("Manual override captured").count() == 0
+
+    page.evaluate("() => { window.activityResponse = () => new Promise(resolve => {window.releaseActivity = resolve}); }")
+    page.get_by_role("button", name="Update activity").click()
+    page.get_by_text("Loading activity…").wait_for()
+    page.evaluate("""() => {
+      panel.hass = {...hass, user: {id: 'viewer', is_admin: false}};
+      releaseActivity({capacity: 1024, persistent: false, events: [{target: 'light.private'}]});
+    }""")
+    assert page.get_by_role("heading", name="Devices", exact=True).is_visible()
+    assert page.get_by_role("button", name="All device activity").count() == 0
+    assert page.get_by_text("light.private").count() == 0
+    assert page.evaluate("panel._activity") is None
+
+
+def test_latest_filter_wins_and_capped_results_are_disclosed(page, devices):
+    page.set_viewport_size({"width": 360, "height": 720})
+    page.evaluate("""() => {
+      window.pendingActivity = [];
+      window.activityResponse = () => new Promise(resolve => pendingActivity.push(resolve));
+    }""")
+    page.get_by_role("button", name="All device activity").click()
+    page.get_by_role("textbox", name="Target entity ID").fill("light.desk")
+    page.get_by_role("button", name="Update activity").click()
+    page.evaluate("""() => {
+      const row = {timestamp_ms: Date.now(), kind: 'cause_changed', target: 'light.desk',
+        rule_id: 'a'.repeat(128), source: 'rule'};
+      pendingActivity[1]({capacity: 1024, persistent: false, events: Array(500).fill(row)});
+      pendingActivity[0]({capacity: 1024, persistent: false, events: [{...row, target: 'light.old'}]});
+    }""")
+    page.get_by_text("Older matches may be omitted.", exact=False).wait_for()
+    assert page.get_by_text("light.old", exact=True).count() == 0
+    assert page.get_by_role("listitem").count() == 500
+    assert page.locator(".activity").evaluate("node => node.scrollWidth <= node.clientWidth")
