@@ -100,15 +100,39 @@ def test_cancel_recipe_replacement_keeps_draft(page):  # noqa: F811
     assert page.evaluate("panel._candidateContents()") == before
 
 
-def test_stale_capability_leaves_current_draft_intact(page):  # noqa: F811
+@pytest.mark.parametrize("open_on_update", [True, False])
+def test_recipe_refresh_preserves_draft_and_selection(page, open_on_update):  # noqa: F811
     page.evaluate("panel.hass = hass")
     page.get_by_text("Create or import", exact=True).click()
     page.get_by_role("button", name="Create Rule", exact=True).click()
-    page.get_by_text("Starter recipes", exact=True).click()
-    page.get_by_label("Motion or occupancy sensor").select_option("binary_sensor.motion")
-    page.get_by_label("Light", exact=True).select_option("light.desk")
+    page.get_by_label("Reason", exact=False).fill("Keep my draft")
     before = page.evaluate("panel._candidateContents()")
-    page.evaluate("hass.states['binary_sensor.motion'].state = 'unavailable'")
-    page.get_by_role("button", name="Fill rule draft").click()
-    assert page.get_by_text("An entity is no longer eligible.", exact=False).is_visible()
+    summary = page.get_by_text("Starter recipes", exact=True)
+    summary.click()
+    trigger = page.get_by_label("Motion or occupancy sensor")
+    trigger.select_option("binary_sensor.motion")
+    light = page.get_by_label("Light", exact=True)
+    light.select_option("light.desk")
+    if open_on_update:
+        trigger.focus()
+    else:
+        summary.click()
+    page.evaluate("""() => {
+      panel.hass = {...hass, states: {...hass.states,
+        'binary_sensor.motion': {...hass.states['binary_sensor.motion'], state: 'unavailable'},
+        'binary_sensor.replacement': {state: 'on', attributes: {device_class: 'occupancy'}},
+      }};
+    }""")
+    if open_on_update:
+        assert trigger.evaluate("node => node === node.getRootNode().activeElement")
+    else:
+        summary.click()
+    page.get_by_text("An entity is no longer eligible.", exact=False).wait_for()
+    assert trigger.input_value() == ""
+    assert light.input_value() == "light.desk"
+    assert trigger.locator("option").evaluate_all("options => options.map(o => o.value)") == [
+        "", "binary_sensor.replacement",
+    ]
+    trigger.select_option("binary_sensor.replacement")
     assert page.evaluate("panel._candidateContents()") == before
+    assert page.evaluate("panel._dirty")

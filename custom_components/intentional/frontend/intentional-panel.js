@@ -136,6 +136,7 @@ class IntentionalPanel extends HTMLElement {
   set hass(hass) {
     const previous = this._hass;
     this._hass = hass;
+    this._refreshRecipeChoices();
     if (previous?.user?.id !== hass?.user?.id || previous?.user?.is_admin !== hass?.user?.is_admin) {
       this._activity = null;
       if (this._screen === "devices") this._render();
@@ -841,16 +842,39 @@ class IntentionalPanel extends HTMLElement {
     });
   }
 
+  _recipeOptions(role) {
+    const choices = this._recipeChoices(this._recipeName, role);
+    return [
+      ["", choices.length ? "Choose an entity" : "No eligible entities"],
+      ...choices.map(({ id, name }) => [id, name === id ? id : `${name} · ${id}`]),
+    ];
+  }
+
+  _refreshRecipeChoices() {
+    if (this._workspace !== "intent" || this._screen !== "edit" || this._selectedRuleId !== "__new__") return;
+    const controls = this.shadowRoot.querySelector('[data-editor-disclosure="recipes"][open]');
+    if (!controls) return;
+    let selectionLost = false;
+    for (const select of controls.querySelectorAll("[data-recipe-entity]")) {
+      const options = this._recipeOptions(select.dataset.recipeEntity);
+      if (options.length === select.options.length && options.every(([value, text], index) =>
+        select.options[index].value === value && select.options[index].textContent === text)) continue;
+      const selected = select.value;
+      select.replaceChildren(...options.map(([value, text]) => new Option(text, value)));
+      select.value = options.some(([value]) => value === selected) ? selected : "";
+      if (selected && !select.value) selectionLost = true;
+    }
+    if (selectionLost) controls.querySelector("[data-recipe-status]").textContent =
+      "An entity is no longer eligible. Choose another entity.";
+  }
+
   _renderRuleRecipes() {
     const name = this._recipeName;
     const recipe = RULE_RECIPES[name];
-    const entitySelect = (role, label) => {
-      const choices = this._recipeChoices(name, role);
-      return `<div class="field"><label for="recipe-${role}">${label}</label><select id="recipe-${role}" data-recipe-entity="${role}" required>
-        <option value="">${choices.length ? "Choose an entity" : "No eligible entities"}</option>
-        ${choices.map(({ id, name }) => `<option value="${id}">${escapeHtml(name === id ? id : `${name} · ${id}`)}</option>`).join("")}
+    const entitySelect = (role, label) =>
+      `<div class="field"><label for="recipe-${role}">${label}</label><select id="recipe-${role}" data-recipe-entity="${role}" required>
+        ${this._recipeOptions(role).map(([id, label]) => `<option value="${id}">${escapeHtml(label)}</option>`).join("")}
       </select></div>`;
-    };
     return `<details class="advanced editor-disclosure" data-editor-disclosure="recipes" data-focus-key="rule-recipes">
       <summary>Starter recipes</summary>
       <div class="form-grid">
@@ -874,7 +898,7 @@ class IntentionalPanel extends HTMLElement {
     const name = this._recipeName;
     if (!this._recipeChoices(name, "trigger").some(choice => choice.id === trigger) ||
         !this._recipeChoices(name, "light").some(choice => choice.id === light)) {
-      controls.querySelector("[data-recipe-status]").textContent = "An entity is no longer eligible. Reopen the editor to refresh the choices.";
+      this._refreshRecipeChoices();
       return;
     }
     const current = this._selectedRuleForm;
@@ -2523,6 +2547,7 @@ class IntentionalPanel extends HTMLElement {
   _bindEvents(preserveEditor = false) {
     this._bindEntityPicker(preserveEditor);
     const listen = (node, event, callback) => { if (node) node[`on${event}`] = callback; };
+    listen(this.shadowRoot.querySelector('[data-editor-disclosure="recipes"]'), "toggle", () => this._refreshRecipeChoices());
     const activityFilters = this.shadowRoot.querySelector(".activity-filters");
     listen(activityFilters, "input", () => {
       this._activity.target = activityFilters.elements.target.value;
@@ -2650,7 +2675,9 @@ class IntentionalPanel extends HTMLElement {
     const form = this._selectedRuleForm;
     if (!form) return;
     const target = event.target;
-    if (target.closest("[data-editor-disclosure=recipes]")) {
+    const recipeControls = target.closest("[data-editor-disclosure=recipes]");
+    if (recipeControls) {
+      if (target.hasAttribute("data-recipe-entity")) recipeControls.querySelector("[data-recipe-status]").textContent = "";
       if (event.type === "change" && target.hasAttribute("data-recipe-name")) {
         this._recipeName = target.value;
         this._render({ replaceEditor: true });
