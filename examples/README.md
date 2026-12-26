@@ -150,3 +150,5 @@ Prefer HA UI buttons for manual clearing. A rule can also clear overrides throug
     data:
       target: light.office
 ```
+
+[Offline whole-home load planning](../docs/load-planning.md) uses local JSON inputs to compare feasible schedules and projected import costs.
