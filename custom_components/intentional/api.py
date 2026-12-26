@@ -76,9 +76,12 @@ from functools import partial
 from typing import Any
 
 from aiohttp import web
+from homeassistant.components import websocket_api
 from homeassistant.components.http import HomeAssistantView, require_admin
-from homeassistant.core import HomeAssistant, valid_entity_id
+from homeassistant.const import EVENT_STATE_CHANGED
+from homeassistant.core import HomeAssistant, callback, valid_entity_id
 from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers.dispatcher import async_dispatcher_connect
 
 from ._engine import __version__  # noqa: TID252
 from ._engine.alerting import (  # noqa: TID252
@@ -119,6 +122,7 @@ from .alerting import (  # noqa: TID252
     alerting_coordinator_key,
     alerting_dispatcher_key,
     alerting_policy_repository_key,
+    alerting_signal,
 )
 from .automatic_rollback import AutomaticRollback, automatic_rollback_key  # noqa: TID252
 from .const import CONF_RULE_DIR, DEFAULT_RULE_DIR, DOMAIN  # noqa: TID252
@@ -136,6 +140,7 @@ from .selector_ingest import ha_selector_planner
 
 MAX_MIGRATION_AUTOMATIONS = 500
 from .lifecycle_writer import LifecycleWriter, lifecycle_writer_key  # noqa: TID252
+from .publication import publication_key, publication_signal
 from .quick_adjust import adjustment_fields, scoped_presentation
 from .room_controls import area_for_target, room_controls_for_engine  # noqa: TID252
 from .rule_files import (  # noqa: TID252
@@ -2738,6 +2743,57 @@ def _parse_history_time(value: Any) -> datetime | None:
 # ── Registration ───────────────────────────────────────────────────
 
 
+@websocket_api.websocket_command({"type": "intentional/subscribe_panel"})
+@websocket_api.require_admin
+@callback
+def _subscribe_panel(hass, connection, msg):
+    """Send an empty invalidation when the panel's live data may have changed."""
+    entry = _entry_for_view(hass)
+    if entry is None:
+        connection.send_error(msg["id"], "not_configured", "Intentional is not configured")
+        return
+
+    subscription_id = msg["id"]
+    pending = None
+
+    @callback
+    def send():
+        nonlocal pending
+        pending = None
+        if connection.user.is_admin and connection.user.is_active:
+            connection.send_event(subscription_id, {})
+
+    @callback
+    def invalidate(*_args):
+        nonlocal pending
+        if pending is None:
+            pending = hass.loop.call_later(0.25, send)
+
+    @callback
+    def is_active_target(data):
+        publisher = hass.data.get(DOMAIN, {}).get(publication_key(entry.entry_id))
+        return publisher is not None and publisher.contains_active_target(data["entity_id"])
+
+    remove = (
+        async_dispatcher_connect(hass, publication_signal(entry.entry_id), invalidate),
+        async_dispatcher_connect(hass, alerting_signal(entry.entry_id), invalidate),
+        hass.bus.async_listen(EVENT_STATE_CHANGED, invalidate, event_filter=is_active_target),
+    )
+
+    @callback
+    def unsubscribe():
+        nonlocal pending
+        for detach in remove:
+            detach()
+        if pending is not None:
+            pending.cancel()
+            pending = None
+
+    connection.subscriptions[subscription_id] = unsubscribe
+    connection.send_result(subscription_id)
+    send()
+
+
 def register_api(hass: HomeAssistant) -> None:
     """Register all API views with HA's HTTP server.
 
@@ -2793,5 +2849,6 @@ def register_api(hass: HomeAssistant) -> None:
     ]
     for view_cls in views:
         hass.http.register_view(view_cls())
+    websocket_api.async_register_command(hass, _subscribe_panel)
     hass.data[_API_REGISTERED] = True
     _LOGGER.info("Registered %d Intentional API views", len(views))

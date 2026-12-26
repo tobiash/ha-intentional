@@ -147,34 +147,6 @@ def test_nested_conditions_stay_yaml_only_even_with_supported_metadata() -> None
     assert "nested" in error
 
 
-def test_frequent_ha_updates_do_not_postpone_refresh_forever() -> None:
-    result = _run_panel_js(r'''(() => {
-      const panel = new IntentionalPanel(); panel._loaded = true;
-      panel._hass = {states: {}};
-      let scheduled = 0, cancelled = 0;
-      globalThis.setTimeout = () => ++scheduled;
-      globalThis.clearTimeout = () => ++cancelled;
-      for (let i = 0; i < 100; i++) panel.hass = {states: {}};
-      return {scheduled, cancelled};
-    })()''')
-    assert result == {"scheduled": 1, "cancelled": 0}
-
-
-def test_refresh_targets_only_visible_workspace() -> None:
-    result = _run_panel_js(r'''(() => {
-      const panel = new IntentionalPanel(); panel._loaded = true; panel._hass = {};
-      let scheduled; const calls = [];
-      globalThis.setTimeout = callback => { scheduled = callback; return 1; };
-      globalThis.clearTimeout = () => {};
-      panel._refreshWorld = () => calls.push("world");
-      panel._loadAlerts = () => calls.push("alerts");
-      panel._workspace = "alert"; panel.hass = {}; scheduled();
-      panel._workspace = "policy"; scheduled = null; panel.hass = {};
-      return {calls, policyScheduled: Boolean(scheduled)};
-    })()''')
-    assert result == {"calls": ["alerts"], "policyScheduled": False}
-
-
 def test_ha_api_errors_preserve_actionable_pagination_message() -> None:
     result = _run_panel_js(r'''(async () => {
       const panel = new IntentionalPanel(); panel._render = () => {};

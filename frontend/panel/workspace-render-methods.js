@@ -26,6 +26,11 @@
 
   _render({ replaceEditor = false } = {}) {
     if (!this.shadowRoot) return;
+    if (this._identityLocked) {
+      const title = this._screen === "devices" ? "Devices" : "Intentional";
+      this.shadowRoot.innerHTML = `<h1>${title}</h1><p role="status">Reopen Intentional after changing accounts.</p>`;
+      return;
+    }
     if (!this._activityAllowed()) this._activity = null;
     const viewKey = [Boolean(this._activity), this._workspace, this._screen, this._editorMode, this._selectedRuleId, this._selectedAlertId].join("|");
     const sameView = viewKey === this._renderedViewKey;
