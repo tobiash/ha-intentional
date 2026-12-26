@@ -32,6 +32,7 @@ MAX_RULES = 100
 MAX_WINDOW_MS = 7 * 86_400_000
 EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 MISSING = object()
+CLOCK_FIELD = "__time__.time_of_day"
 TEMPLATE_MARKERS = ("{{", "{%", "{#")
 ANNOTATION_LIMITATION = (
     "This mode substitutes placeholders for alert annotation text. "
@@ -245,7 +246,7 @@ def expression_fields(node: Any) -> set[str]:
     return set()
 
 
-def coverage(engine: Engine, timeline: list[dict[str, Any]], targets: set[str]) -> dict[str, Any]:
+def static_dependencies(engine: Engine) -> tuple[set[str], int]:
     required = set()
     selector_rules = 0
     for rule in engine.loaded_rules():
@@ -256,6 +257,8 @@ def coverage(engine: Engine, timeline: list[dict[str, Any]], targets: set[str]) 
             required.add(f"{rule.for_entity}.state")
         if rule.hysteresis:
             required.add(f"{rule.hysteresis.entity}.state")
+        if rule.dynamic_hold_after and rule.dynamic_hold_after.adjustments:
+            required.add(CLOCK_FIELD)
         if any(
             (
                 rule.observe_selectors,
@@ -266,14 +269,18 @@ def coverage(engine: Engine, timeline: list[dict[str, Any]], targets: set[str]) 
         ):
             selector_rules += 1
 
-    initial = set(timeline[0].get("states", {}))
-    observed = {key for step in timeline for key in step.get("states", {})}
+    return required, selector_rules
+
+
+def coverage(engine: Engine, timeline: list[dict[str, Any]], targets: set[str]) -> dict[str, Any]:
+    required, selector_rules = static_dependencies(engine)
+    initial = set(timeline[0].get("states", {})) - {CLOCK_FIELD}
+    observed = {key for step in timeline for key in step.get("states", {})} - {CLOCK_FIELD}
     actual = {key for step in timeline for key in step.get("actual", {})}
-    clock = "__time__.time_of_day"
     if timeline[0].get("time_of_day") is not None:
-        initial.add(clock)
+        initial.add(CLOCK_FIELD)
     if any(step.get("time_of_day") is not None for step in timeline):
-        observed.add(clock)
+        observed.add(CLOCK_FIELD)
     pulse_sources = {
         key.removesuffix(".changed") + ".state": key for key in required if key.endswith(".changed")
     }
