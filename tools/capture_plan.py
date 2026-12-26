@@ -13,20 +13,17 @@ from intentional.simulation import MAX_ACTUAL_STATES_PER_STEP, MAX_STATE_UPDATES
 if __package__:
     from .entity_ids import valid_entity_id
     from .replay_capture import ATTRIBUTE, RESERVED
-    from .replay_diff import ReplayInputError, load_engine, static_dependencies
+    from .replay_diff import CLOCK_FIELD, ReplayInputError, load_engine, static_dependencies
 else:
     from entity_ids import valid_entity_id
     from replay_capture import ATTRIBUTE, RESERVED
-    from replay_diff import ReplayInputError, load_engine, static_dependencies
-
-CLOCK = "__time__.time_of_day"
+    from replay_diff import CLOCK_FIELD, ReplayInputError, load_engine, static_dependencies
 
 
 def plan_capture(paths, *, omit_alert_annotations=False):
     fields = set()
     targets = set()
     limitations = set()
-    clock = False
     omitted_count = 0
     for path in paths:
         if not path.is_file():
@@ -46,13 +43,11 @@ def plan_capture(paths, *, omit_alert_annotations=False):
                 limitations.add("generator_samples_are_not_captured")
             if rule.effects:
                 limitations.add("effect_targets_are_not_planned")
-            if rule.dynamic_hold_after and rule.dynamic_hold_after.adjustments:
-                clock = True
 
     observations = defaultdict(set)
     inferred = []
     unsupported = []
-    for key in sorted(fields - {CLOCK}):
+    for key in sorted(fields - {CLOCK_FIELD}):
         entity, _, field = key.rpartition(".")
         if not valid_entity_id(entity, ascii_only=True) or not ATTRIBUTE.fullmatch(field):
             # Invalid names may contain arbitrary source text.
@@ -80,7 +75,7 @@ def plan_capture(paths, *, omit_alert_annotations=False):
     return {
         "observations": {entity: sorted(names) for entity, names in observations.items()},
         "literal_actual_targets": sorted(targets),
-        "clock_required": clock or CLOCK in fields,
+        "clock_required": CLOCK_FIELD in fields,
         "inferred_change_pulses": inferred,
         "unsupported_fields": unsupported,
         "limitations": sorted(limitations),

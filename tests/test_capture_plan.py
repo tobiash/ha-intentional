@@ -215,3 +215,52 @@ def test_plan_keeps_lifecycle_dependencies_and_does_not_expand_selectors(tmp_pat
         "selector_observations_need_memberships_and_fields",
         "selector_targets_need_memberships",
     ]
+
+
+def test_clock_adjusted_hold_coverage_agrees_with_capture_plan(tmp_path):
+    rules = tmp_path / "night.yaml"
+    daytime = tmp_path / "day.yaml"
+    capture = tmp_path / "capture.json"
+    source = """
+- id: office
+  while: {binary_sensor.office: on}
+  hold:
+    after:
+      tiers: [{active_for: 0s, duration: 30s}]
+      adjustments: [{from: "22:00", until: "06:00", add: 5s}]
+      max: 35s
+  intent: {light.office: {state: on}}
+"""
+    rules.write_text(source)
+    daytime.write_text(
+        source.replace('adjustments: [{from: "22:00", until: "06:00", add: 5s}]', "adjustments: []")
+    )
+    plan = output("capture_plan", rules)
+    assert plan["clock_required"]
+    assert plan["observations"] == {"binary_sensor.office": []}
+    assert not output("capture_plan", daytime)["clock_required"]
+    timeline = [
+        {"states": {"binary_sensor.office.state": "on"}},
+        {"advance_ms": 1000, "states": {"binary_sensor.office.state": "off"}},
+        {"advance_ms": 30_000},
+        {"advance_ms": 5000},
+    ]
+    capture.write_text(json.dumps({"timeline": timeline}))
+    clockless = output("replay_diff", capture, rules, daytime, "--format", "json")
+    assert clockless["coverage"]["baseline"]["static_fields_never_recorded"] == [
+        "__time__.time_of_day"
+    ]
+    assert clockless["coverage"]["candidate"]["static_fields_never_recorded"] == []
+    assert clockless["differences"] == []
+
+    for step in timeline:
+        step["time_of_day"] = "23:00"
+    capture.write_text(json.dumps({"timeline": timeline}))
+    timed = output("replay_diff", capture, rules, daytime, "--format", "json")
+    assert timed["coverage"]["baseline"]["static_fields_recorded_at_first_step"] == 2
+    assert timed["coverage"]["baseline"]["static_fields_never_recorded"] == []
+    assert [step["at"]["elapsed_ms"] for step in timed["differences"]] == [31_000, 36_000]
+    assert [step["desired_field_withdrawals"][0]["side"] for step in timed["differences"]] == [
+        "candidate",
+        "baseline",
+    ]
