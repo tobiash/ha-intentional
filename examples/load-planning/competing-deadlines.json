@@ -1,0 +1,41 @@
+{
+  "start": "2026-03-14T06:00:00+01:00",
+  "slot_minutes": 60,
+  "currency": "EUR",
+  "slots": [
+    {
+      "import_rate": "0.27",
+      "fixed_w": 600,
+      "solar_w": 0,
+      "limit_w": 4000,
+      "quiet": true
+    },
+    {
+      "import_rate": "0.27",
+      "fixed_w": 550,
+      "solar_w": 0,
+      "limit_w": 4000,
+      "quiet": true
+    }
+  ],
+  "loads": [
+    {
+      "entity_id": "switch.ev_charging",
+      "power_w": 2400,
+      "duration": 2,
+      "earliest": 0,
+      "deadline": 2,
+      "contiguous": false,
+      "noisy": false
+    },
+    {
+      "entity_id": "switch.water_heater",
+      "power_w": 1600,
+      "duration": 2,
+      "earliest": 0,
+      "deadline": 2,
+      "contiguous": false,
+      "noisy": false
+    }
+  ]
+}

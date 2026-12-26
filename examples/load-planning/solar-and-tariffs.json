@@ -1,0 +1,120 @@
+{
+  "start": "2026-03-14T06:00:00+01:00",
+  "slot_minutes": 60,
+  "currency": "EUR",
+  "slots": [
+    {
+      "import_rate": "0.27",
+      "fixed_w": 600,
+      "solar_w": 0,
+      "limit_w": 4000,
+      "quiet": true
+    },
+    {
+      "import_rate": "0.27",
+      "fixed_w": 550,
+      "solar_w": 0,
+      "limit_w": 4000,
+      "quiet": true
+    },
+    {
+      "import_rate": "0.32",
+      "fixed_w": 750,
+      "solar_w": 100,
+      "limit_w": 4000,
+      "quiet": false
+    },
+    {
+      "import_rate": "0.31",
+      "fixed_w": 650,
+      "solar_w": 450,
+      "limit_w": 4000,
+      "quiet": false
+    },
+    {
+      "import_rate": "0.19",
+      "fixed_w": 550,
+      "solar_w": 1100,
+      "limit_w": 4000,
+      "quiet": false
+    },
+    {
+      "import_rate": "0.16",
+      "fixed_w": 500,
+      "solar_w": 2200,
+      "limit_w": 4000,
+      "quiet": false
+    },
+    {
+      "import_rate": "0.15",
+      "fixed_w": 450,
+      "solar_w": 2700,
+      "limit_w": 4000,
+      "quiet": false
+    },
+    {
+      "import_rate": "0.20",
+      "fixed_w": 500,
+      "solar_w": 2100,
+      "limit_w": 4000,
+      "quiet": false
+    },
+    {
+      "import_rate": "0.29",
+      "fixed_w": 800,
+      "solar_w": 1000,
+      "limit_w": 4000,
+      "quiet": false
+    },
+    {
+      "import_rate": "0.36",
+      "fixed_w": 1300,
+      "solar_w": 250,
+      "limit_w": 3200,
+      "quiet": false
+    },
+    {
+      "import_rate": "0.41",
+      "fixed_w": 900,
+      "solar_w": 0,
+      "limit_w": 4000,
+      "quiet": true
+    },
+    {
+      "import_rate": "0.31",
+      "fixed_w": 650,
+      "solar_w": 0,
+      "limit_w": 4000,
+      "quiet": true
+    }
+  ],
+  "loads": [
+    {
+      "entity_id": "switch.ev_charging",
+      "power_w": 2400,
+      "duration": 3,
+      "earliest": 0,
+      "deadline": 12,
+      "contiguous": false,
+      "noisy": false
+    },
+    {
+      "entity_id": "switch.dishwasher",
+      "power_w": 1400,
+      "duration": 2,
+      "earliest": 2,
+      "deadline": 10,
+      "contiguous": true,
+      "noisy": true
+    },
+    {
+      "entity_id": "switch.water_heater",
+      "power_w": 1600,
+      "duration": 2,
+      "earliest": 0,
+      "deadline": 8,
+      "contiguous": false,
+      "noisy": false
+    }
+  ]
+}
