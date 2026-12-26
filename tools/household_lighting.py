@@ -18,6 +18,8 @@ from intentional.yaml_loader import load_rules_from_string
 from tools.scenario_checks import CheckInputError, fields, integer, read_json
 
 NAME = r"[a-z][a-z0-9_]{0,47}"
+# Match Home Assistant core's object ID grammar without importing HA.
+OBJECT_ID = r"(?!_)[\da-z_]+(?<!_)"
 
 
 def identifier(value, pattern, label):
@@ -71,9 +73,9 @@ def context_gates(context):
     if context["activity"] in {"unknown", "unavailable"}:
         raise CheckInputError("activity must be known")
     gates = {}
-    boolean_helper = r"input_boolean\." + NAME
+    boolean_helper = r"input_boolean\." + OBJECT_ID
     helper(context["occupied"], boolean_helper, "on", gates)
-    helper(context["activity_helper"], r"input_select\." + NAME, context["activity"], gates)
+    helper(context["activity_helper"], r"input_select\." + OBJECT_ID, context["activity"], gates)
     for mode in ("sleep", "guest"):
         spec = context[mode]
         fields(spec, ("helper", "active"))
@@ -103,7 +105,7 @@ def override_spec(spec, now, zones):
     identifier(spec["zone"], NAME, "override zone")
     if spec["zone"] not in zones:
         raise CheckInputError("override zone must be supplied")
-    identifier(spec["timer"], r"timer\." + NAME, "override timer")
+    identifier(spec["timer"], r"timer\." + OBJECT_ID, "override timer")
     percent(spec["brightness"])
     return spec, timestamp(spec["expires"]) > now
 
@@ -114,7 +116,7 @@ def zone_preferences(zone, preferences, context, used):
     if not isinstance(lights, list) or not 1 <= len(lights) <= 16:
         raise CheckInputError("each zone requires 1 to 16 lights")
     for light in lights:
-        identifier(light, r"light\." + NAME, "light entity")
+        identifier(light, r"light\." + OBJECT_ID, "light entity")
         if light in used:
             raise CheckInputError("each light must occur in only one zone")
         used.add(light)
@@ -158,10 +160,10 @@ def decision(bounds, preferences):
     return level, f"Equal-weight compromise with worst deviation {worst} and total {total}."
 
 
-def draft_rule(prefix, zone, variant, lights, level, gates):
+def draft_rule(prefix, zone, lights, level, gates):
     value = {"state": "on", "brightness_pct": level} if level else {"state": "off"}
     return {
-        "id": f"{prefix}-{zone}-{variant}",
+        "id": f"{prefix}-{zone}-baseline",
         "while": {entity: {"is": state} for entity, state in gates.items()},
         "intent": dict.fromkeys(lights, value),
         "reason": "Reviewed household lighting context",
@@ -177,8 +179,11 @@ async def plan(spec):
     zones = entries(spec["zones"], 8)
     override, fresh = override_spec(spec.get("override"), now, spec["zones"])
     rules, reports, used = [], {}, set()
-    baseline, unchanged, during = {}, {}, {}
+    baseline, unchanged = {}, {}
     prefix = f"household-{context['room']}-{context['activity']}"
+    for mode in ("sleep", "guest"):
+        state = "on" if context[mode]["active"] else "off"
+        prefix += f"-{mode}-{state}"
     for name, zone in zones:
         lights, bounds, targets = zone_preferences(zone, preferences, context, used)
         level, reason = decision(bounds, targets)
@@ -186,7 +191,7 @@ async def plan(spec):
         applies = override is not None and override["zone"] == name
         base_gates = {**gates, override["timer"]: "idle"} if applies else gates
         if level is not None:
-            rule = draft_rule(prefix, name, "baseline", lights, level, base_gates)
+            rule = draft_rule(prefix, name, lights, level, base_gates)
             rules.append(rule)
             baseline.update(rule["intent"])
             if not applies:
@@ -196,29 +201,23 @@ async def plan(spec):
             if not fresh:
                 reports[name]["override"] = "Expired. Baseline requires an idle timer."
             elif all(low <= requested <= high for low, high in bounds.values()):
-                reports[name]["override"] = f"{requested}% until the supplied timer leaves active."
-                rule = draft_rule(
-                    prefix,
-                    name,
-                    "override",
-                    lights,
-                    requested,
-                    {**gates, override["timer"]: "active"},
-                )
-                rules.append(rule)
-                during.update(rule["intent"])
+                reports[name]["override"] = {
+                    "preview_brightness": requested,
+                    "expires": override["expires"],
+                    "reason": "Preview only. Timer state cannot enforce a one-time expiry.",
+                }
             else:
-                reports[name]["override"] = "Abstained while timer is active due to hard bounds."
+                reports[name]["override"] = "Override rejected due to hard bounds."
     draft = {"rules": rules}
     # Avoid YAML anchors even where lights share equal values.
     for rule in rules:
         rule["intent"] = {light: dict(value) for light, value in rule["intent"].items()}
     text = yaml.safe_dump(draft, sort_keys=False)
-    preview = await verify(text, gates, context["occupied"], override, baseline, unchanged, during)
+    preview = await verify(text, gates, context["occupied"], override, baseline, unchanged)
     return text, {"zones": reports, "simulation": preview}
 
 
-async def verify(text, gates, occupied, override, baseline, unchanged, during):
+async def verify(text, gates, occupied, override, baseline, unchanged):
     rules = load_rules_from_string(text)
     engine = Engine(clock_fn=lambda: 1_000)
     engine.load_rules(rules, target_policies=rules.target_policies)
@@ -226,11 +225,11 @@ async def verify(text, gates, occupied, override, baseline, unchanged, during):
     stages = {"context absent": ({}, {})}
     if override is not None:
         timer = f"{override['timer']}.state"
-        stages["timer active"] = ({**states, timer: "active"}, unchanged | during)
+        stages["timer active"] = ({**states, timer: "active"}, unchanged)
         stages["timer idle"] = ({timer: "idle"}, baseline)
+        stages["timer active again"] = ({timer: "active"}, unchanged)
         stages["timer paused"] = ({timer: "paused"}, unchanged)
         stages["timer unavailable"] = ({timer: "unavailable"}, unchanged)
-        stages["timer active again"] = ({timer: "active"}, unchanged | during)
     else:
         stages["context active"] = (states, baseline)
     for entity in states:

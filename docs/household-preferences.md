@@ -30,26 +30,29 @@ input file and terminal output are under your control.
   guest modes. Use `[0, 100]` to explicitly allow the full range. Zero means
   off. Guest limits come from the supplied policy, with no guest profile.
 - An optional override supplies one zone, a dedicated HA timer, brightness,
-  and an offset-aware expiry. Use the timer for this override alone. Its
-  owner must set the duration to the remaining time until expiry and ensure
-  it goes idle at expiry. The draft cannot enforce a wall-clock deadline or
-  distinguish a restarted timer from the original one. Retire the draft or
-  remove the override rule before reusing the timer or session helpers.
+  and an offset-aware expiry. The review shows an eligible override's proposed
+  brightness before expiry. The YAML contains only baseline rules because
+  timer state alone cannot enforce a one-time deadline. For the override zone,
+  the baseline requires an idle timer. Active, paused, missing, and unavailable
+  timers leave the zone unclaimed, including if the timer is restarted.
 
 A compromise stays inside every applicable hard range, minimizes the largest
 distance from any participant's preference, then minimizes total distance,
 then favors lower brightness. Without preferences, a single hard-required
 level can still be emitted. Incompatible ranges leave the zone unclaimed,
-even during an override. A disallowed override leaves its zone unclaimed
-while the timer is active. Planning at or after expiry omits the override
-rule. For that zone, the baseline requires an idle timer. Paused, missing,
-and unavailable timers leave it unclaimed.
+even during an override. A requested override outside the hard ranges is
+rejected. At or after expiry its preview reports that it has expired.
 
 The real loader and simulator check desired values and that claims withdraw
-when the context ends or helper states become unavailable. A mode change
-requires a separately reviewed draft. Before incorporating any draft, verify
-helper truth and zone assignments and review existing rules that also affect
-these lights. Hard bounds govern this planner's own claims. Other rules,
+when the context ends or helper states become unavailable. Sleep and guest
+mode drafts can coexist for the same room and activity when they use the same
+helpers and each covers a distinct pair of mode states. Replace the previous
+draft for the same room, activity, and mode pair when changing its
+participants, bounds, zones, or helpers. Remove superseded rules for zones
+that have been removed or now abstain.
+
+Before incorporating any draft, verify helper truth and zone assignments
+and review existing rules that also affect these lights. Hard bounds govern this planner's own claims. Other rules,
 manual control, helper errors, and physical light spill can affect the room.
 The draft uses ordinary automation authority and the receiving installation's
 manual control policy. Withdrawal releases the claim to Intentional's normal
