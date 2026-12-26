@@ -118,6 +118,7 @@ class TickRuntime:
     _timing_max_ms: dict[str, int] = field(default_factory=dict)
     _timing_samples: dict[str, int] = field(default_factory=dict)
     _stage_last_run_ms: dict[str, int] = field(default_factory=dict)
+    rule_generation: str | None = None
 
     def advance_revision(self) -> int:
         """Record one atomic mutation of engine or reconciliation state."""
