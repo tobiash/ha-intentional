@@ -92,6 +92,9 @@ class ReconciliationEvent:
     promotion_token: _DriftPromotionToken | None = field(
         default=None, repr=False, compare=False
     )
+    # An empty rule ID identifies a manual winner. None means unknown.
+    withdrawal: bool = field(default=False, compare=False)
+    withdrawal_rule_id: str | None = field(default=None, compare=False)
 
 
 @dataclass(frozen=True)
@@ -1135,11 +1138,17 @@ class Reconciliation:
         *,
         revision_is_current: Callable[[], bool] | None = None,
         before_dispatch: Callable[[], Awaitable[None]] | None = None,
+        resolved_targets: dict[str, Any] | None = None,
     ) -> list[ReconciliationEvent]:
-        """Confirm pending drift, apply resolved targets, and withdraw stale ones."""
+        """Confirm drift and apply or withdraw targets.
+
+        When supplied, resolved_targets receives this cycle's resolutions.
+        They are provisional until the caller checks the revision fence.
+        """
         self._last_reconciliation_now_ms = now_ms
         events: list[ReconciliationEvent] = []
-        resolved_targets: dict[str, Any] = {}
+        if resolved_targets is None:
+            resolved_targets = {}
         self._reclassify_pending_drift(engine, adapter)
         events.extend(self._confirm_pending_drift(engine, adapter, context_tracker, now_ms))
         promoted_targets = {event.target for event in events if event.kind == "drift_promoted"}
@@ -1617,6 +1626,7 @@ class Reconciliation:
         active_targets = set(engine.list_active_targets())
         for stale_target in sorted(set(self._last_resolved) - active_targets):
             previous = self._last_resolved[stale_target]
+            rule_id = previous.winner_key[0] if previous.winner_key is not None else None
             policy = getattr(engine, "target_policy", lambda _target: None)(stale_target)
             explicit_withdraw = _owned_withdrawals(previous)
             if previous.dispatch == "shadow" or policy is not None and policy.dispatch == "shadow":
@@ -1640,7 +1650,8 @@ class Reconciliation:
                 ownership = policy.ownership if policy is not None else previous.ownership
                 events.append(
                     ReconciliationEvent(
-                        "withdraw_skipped_target_policy", stale_target, {"ownership": ownership}
+                        "withdraw_skipped_target_policy", stale_target, {"ownership": ownership},
+                        withdrawal=True, withdrawal_rule_id=rule_id
                     )
                 )
                 continue
@@ -1680,6 +1691,7 @@ class Reconciliation:
             ):
                 denial = {
                     "code": "target_unavailable",
+                    "withdraw": True,
                     "message": (
                         f"{stale_target} is unavailable; dispatch is skipped."
                     ),
@@ -1688,10 +1700,17 @@ class Reconciliation:
                     self._policy_denials[stale_target] = denial
                     events.append(
                         ReconciliationEvent(
-                            "service_denied_target_policy", stale_target, denial
+                            "service_denied_target_policy", stale_target, denial,
+                            withdrawal=True, withdrawal_rule_id=rule_id
                         )
                     )
                 continue
+            previous_denial = self._policy_denials.pop(stale_target, None)
+            if previous_denial is not None:
+                events.append(ReconciliationEvent(
+                    "service_target_policy_recovered", stale_target, previous_denial,
+                    withdrawal=True, withdrawal_rule_id=rule_id,
+                ))
             if current_state is not None and service_plan_matches_state(signature, current_state):
                 self._last_resolved.pop(stale_target, None)
                 self._last_applied[stale_target] = signature
@@ -1704,7 +1723,10 @@ class Reconciliation:
                     self._observed_satisfied.pop(stale_target, None)
                     self._clear_drift_candidate(stale_target)
                     events.append(
-                        ReconciliationEvent("withdraw_cancelled_user_change", stale_target)
+                        ReconciliationEvent(
+                            "withdraw_cancelled_user_change", stale_target,
+                            withdrawal=True, withdrawal_rule_id=rule_id,
+                        )
                     )
                     continue
                 suppress_until = self._drift_suppressed_until.get(stale_target)
@@ -1716,6 +1738,7 @@ class Reconciliation:
                 calls,
                 signature,
                 withdraw=True,
+                withdrawal_rule_id=rule_id,
                 revision_is_current=revision_is_current,
                 before_dispatch=before_dispatch,
             )
@@ -1786,6 +1809,7 @@ class Reconciliation:
         signature: ServicePlanSignature,
         *,
         withdraw: bool = False,
+        withdrawal_rule_id: str | None = None,
         revision_is_current: Callable[[], bool] | None = None,
         before_dispatch: Callable[[], Awaitable[None]] | None = None,
     ) -> _ServicePlanResult:
@@ -1819,6 +1843,7 @@ class Reconciliation:
                             "retry_after_ms": self._service_failure_backoff_ms,
                             "withdraw": withdraw,
                         },
+                        withdrawal=withdraw, withdrawal_rule_id=withdrawal_rule_id,
                     )
                 )
                 if revision_is_current is not None and not revision_is_current():
@@ -1841,6 +1866,7 @@ class Reconciliation:
                         "service_data": service_data,
                         "withdraw": withdraw,
                     },
+                    withdrawal=withdraw, withdrawal_rule_id=withdrawal_rule_id,
                 )
             )
             completed.append((domain, service, service_data))

@@ -76,7 +76,7 @@ from typing import Any
 
 from aiohttp import web
 from homeassistant.components.http import HomeAssistantView, require_admin
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, valid_entity_id
 from homeassistant.helpers import entity_registry as er
 
 from ._engine import __version__  # noqa: TID252
@@ -118,6 +118,7 @@ from .alerting import (  # noqa: TID252
 )
 from .automatic_rollback import AutomaticRollback, automatic_rollback_key  # noqa: TID252
 from .const import CONF_RULE_DIR, DEFAULT_RULE_DIR, DOMAIN  # noqa: TID252
+from .decision_log import CAPACITY, MAX_QUERY_LIMIT, decision_log_key
 from .diagnostics import list_diagnostics  # noqa: TID252
 from .document_validation import (  # noqa: TID252
     load_and_preflight_document,
@@ -2347,6 +2348,45 @@ class IntentionalWorldView(HomeAssistantView):
         return web.json_response(redact_sensitive(world))
 
 
+class IntentionalDecisionLogView(HomeAssistantView):
+    """Query the local history for the selected config entry."""
+
+    url = "/api/intentional/decision_log"
+    name = "api:intentional:decision_log"
+    requires_auth = True
+
+    @require_admin
+    async def get(self, request: web.Request) -> web.Response:
+        target = request.query.get("target")
+        if target is not None and (len(target) > 255 or not valid_entity_id(target)):
+            return _error("`target` must be an entity ID", "bad_request", 400)
+        try:
+            since_ms = int(request.query["since_ms"]) if "since_ms" in request.query else None
+            until_ms = int(request.query["until_ms"]) if "until_ms" in request.query else None
+            limit = int(request.query.get("limit", "100"))
+        except ValueError:
+            return _error("Time bounds and limit must be integers", "bad_request", 400)
+        if (
+            not 1 <= limit <= MAX_QUERY_LIMIT
+            or (since_ms is not None and since_ms < 0)
+            or (until_ms is not None and until_ms < 0)
+            or (since_ms is not None and until_ms is not None and since_ms > until_ms)
+        ):
+            return _error("Invalid time range or limit", "bad_request", 400)
+        hass = request.app["hass"]
+        entry = _entry_for_view(hass)
+        history = None if entry is None else hass.data.get(DOMAIN, {}).get(decision_log_key(entry.entry_id))
+        if history is None:
+            return _error("Intentional not loaded", "not_loaded", 503)
+        events = history.query(target=target, since_ms=since_ms, until_ms=until_ms, limit=limit)
+        return web.json_response({
+            "count": len(events),
+            "capacity": CAPACITY,
+            "persistent": history.persistent,
+            "events": events,
+        })
+
+
 class IntentionalDiagnosticsView(HomeAssistantView):
     """GET /api/intentional/diagnostics — recent runtime diagnostic events."""
 
@@ -2669,6 +2709,7 @@ def register_api(hass: HomeAssistant) -> None:
         IntentionalSimulateView,
         IntentionalReplayView,
         IntentionalWorldView,
+        IntentionalDecisionLogView,
         IntentionalDiagnosticsView,
         IntentionalHAMigrationListView,
         IntentionalHAMigrationProposeView,

@@ -29,6 +29,7 @@ if TYPE_CHECKING:
     )
     from .alerting import AlertDeadlineDriver
     from .automatic_rollback import AutomaticRollback
+    from .decision_log import DecisionLog
     from .lifecycle_writer import LifecycleWriter
     from .publication import EntityPublication
     from .rule_store import StorageRuleStore
@@ -66,6 +67,7 @@ class TickDriver:
     commit_events: Callable[[list[ReconciliationEvent], int], None]
     dispatch_effects: Callable[[set[str], int, Callable[[], Awaitable[None]]], Awaitable[set[str] | None]]
     clock: Callable[[], int] = monotonic_ms
+    decision_log: DecisionLog | None = None
 
     async def async_run(self) -> None:
         """Run until stopped/cancelled, then attempt a final durable checkpoint."""
@@ -156,10 +158,12 @@ class TickDriver:
                 return
 
             started = self.clock()
+            resolved_targets: dict[str, Any] = {}
             events = await self.reconciler.tick(
                 self.engine, self.ha_adapter, self.contexts, now_ms,
                 revision_is_current=lambda: runtime.is_revision(revision),
                 before_dispatch=lambda: self.rollback.async_disqualify("service_call_attempted"),
+                resolved_targets=resolved_targets,
             )
             self._timing("reconciliation", started)
             dispatch_started = self.clock()
@@ -167,6 +171,8 @@ class TickDriver:
             async with runtime.mutation_lock:
                 if not runtime.is_revision(revision):
                     return
+                if self.decision_log is not None:
+                    self.decision_log.capture(resolved_targets, events)
                 self.commit_events(events, now_ms)
                 previous_scenes = set(runtime.active_scenes)
             self._timing("reconciliation_commit", started)

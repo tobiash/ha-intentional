@@ -270,3 +270,30 @@ async def test_stable_stages_are_throttled_but_pulses_force_alert_observation(cy
     assert driver.publication.publish_if_changed.call_count == 2
     assert driver.engine.alert_observations.call_count == 3
     assert driver.engine.list_authored_rule_statuses.call_count == 4
+
+
+async def test_decision_history_reuses_resolution_and_stable_ticks_add_no_records(cycle, monkeypatch):
+    from custom_components.intentional.decision_log import DecisionLog
+
+    driver = cycle.driver
+    original_resolve = driver.engine.resolve
+    resolve = Mock(wraps=original_resolve)
+    monkeypatch.setattr(driver.engine, "resolve", resolve)
+    await driver.async_step()
+    baseline_resolutions = resolve.call_count
+
+    store = Mock()
+    driver.decision_log = DecisionLog(store)
+    resolve.reset_mock()
+    await driver.async_step()
+    assert resolve.call_count == baseline_resolutions == 1
+    assert driver.decision_log.query(limit=1)[0]["kind"] == "cause_changed"
+    store.async_delay_save.assert_called_once()
+
+    # Simulate the pending snapshot having been written.
+    snapshot = store.async_delay_save.call_args.args[0]
+    saved = snapshot()
+    store.reset_mock()
+    await driver.async_step()
+    assert driver.decision_log.query() == list(reversed(saved))
+    store.async_delay_save.assert_not_called()
