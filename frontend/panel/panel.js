@@ -1254,7 +1254,9 @@ class IntentionalPanel extends HTMLElement {
     if (action === "migration-propose") this._proposeMigration();
     if (action === "migration-add") this._addMigrationProposal();
     if (action === "rollback-apply") this._applyRollback();
-    if (action === "new-rule" && this._document && !this._documentLoading && !this._loadError) this._newRule();
+    if (action === "new-rule" && this._document && !this._documentLoading && !this._loadError && this._newRule()) {
+      this.shadowRoot.querySelector('[data-focus-key="recipe-summary"]')?.focus();
+    }
     if (action === "use-recipe") this._useRuleRecipe(button);
     if (action === "show-document") this._showDocument();
     if (action === "show-guided-fields") this._showGuidedFields();

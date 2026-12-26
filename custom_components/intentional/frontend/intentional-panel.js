@@ -959,7 +959,7 @@ class IntentionalPanel extends HTMLElement {
     this._preview = null;
     this._simulation = null;
     this._render();
-    this.shadowRoot?.querySelector("[data-recipe-summary]")?.focus();
+    return true;
   }
 
   _recipeChoices(name, role) {
@@ -1015,7 +1015,7 @@ class IntentionalPanel extends HTMLElement {
         <option value="">Choose an entity</option>
       </select></div>`;
     return `<details class="advanced editor-disclosure" data-editor-disclosure="recipes" data-focus-key="rule-recipes">
-      <summary data-recipe-summary data-focus-key="recipe-summary">Starter recipes</summary>
+      <summary data-focus-key="recipe-summary">Starter recipes</summary>
       <div class="form-grid">
         <div class="field"><label for="rule-recipe-name">Recipe</label><select id="rule-recipe-name" data-recipe-name data-focus-key="recipe-name">
           ${Object.entries(RULE_RECIPES).map(([id, item]) => `<option value="${id}" ${id === name ? "selected" : ""}>${item.name}</option>`).join("")}
@@ -3105,7 +3105,9 @@ class IntentionalPanel extends HTMLElement {
     if (action === "migration-propose") this._proposeMigration();
     if (action === "migration-add") this._addMigrationProposal();
     if (action === "rollback-apply") this._applyRollback();
-    if (action === "new-rule" && this._document && !this._documentLoading && !this._loadError) this._newRule();
+    if (action === "new-rule" && this._document && !this._documentLoading && !this._loadError && this._newRule()) {
+      this.shadowRoot.querySelector('[data-focus-key="recipe-summary"]')?.focus();
+    }
     if (action === "use-recipe") this._useRuleRecipe(button);
     if (action === "show-document") this._showDocument();
     if (action === "show-guided-fields") this._showGuidedFields();

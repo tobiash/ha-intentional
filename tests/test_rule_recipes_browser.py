@@ -159,9 +159,11 @@ def test_create_rule_keyboard_navigation_at_320px(page):  # noqa: F811
     page.keyboard.press("Tab")
     recipe = page.get_by_label("Recipe", exact=True)
     assert recipe.evaluate("node => node === node.getRootNode().activeElement")
-    assert page.get_by_label("Motion or occupancy sensor").locator("option").evaluate_all(
-        "options => options.map(o => o.value)"
-    ) == ["", "binary_sensor.motion"]
+    trigger = page.get_by_label("Motion or occupancy sensor")
+    trigger.locator('option[value="binary_sensor.motion"]').wait_for(state="attached")
+    assert trigger.locator("option").evaluate_all("options => options.map(o => o.value)") == [
+        "", "binary_sensor.motion",
+    ]
     assert page.evaluate("document.documentElement.scrollWidth <= 320")
     page.get_by_label("Reason", exact=False).fill("Keep my draft")
     before = page.evaluate("panel._candidateContents()")
