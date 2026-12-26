@@ -3,7 +3,9 @@
 From the repository on your desktop, set `HASS_URL` to your Home Assistant
 HTTPS origin and provide an HA admin bearer token privately through
 `HASS_TOKEN`. Use a certificate trusted by Python. The decision-log endpoint
-requires admin access. The exporter uses GET requests and follows no redirects.
+requires admin access. A successful export makes three GETs, two for Recorder
+history and one for the decision log, and follows no redirects. Each response
+is capped at 8 MiB.
 
 ```sh
 PYTHONPATH=src:. python -m tools.preference_export \
