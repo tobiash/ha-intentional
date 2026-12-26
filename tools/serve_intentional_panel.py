@@ -10,6 +10,7 @@ installing a new integration build on a real Home Assistant instance.
 from __future__ import annotations
 
 import argparse
+import asyncio
 import json
 import sys
 from http import HTTPStatus
@@ -23,7 +24,7 @@ if str(SRC_ROOT) not in sys.path:
     sys.path.insert(0, str(SRC_ROOT))
 
 from intentional.engine import Engine  # noqa: E402
-from intentional.projection import simulation_step  # noqa: E402
+from intentional.simulation import simulate_timeline, validate_simulation_input  # noqa: E402
 from intentional.yaml_loader import RuleLoadError, load_rules_from_string  # noqa: E402
 
 PANEL_PATH = REPO_ROOT / "custom_components" / "intentional" / "frontend" / "intentional-panel.js"
@@ -168,19 +169,30 @@ class Handler(BaseHTTPRequestHandler):
             return
         engine = Engine(clock_fn=lambda: 0, selector_resolver=lambda _selector: [])
         engine.load_rules(rules)
-        steps = []
-        for index, step in enumerate(timeline):
-            if not isinstance(step, dict):
-                self._json({"error": f"timeline[{index}] must be a mapping"}, HTTPStatus.BAD_REQUEST)
-                return
-            if step.get("advance_ms", 0):
-                engine.advance_clock(int(step["advance_ms"]))
-            for key, value in step.get("states", {}).items():
-                if isinstance(key, str) and "." in key:
-                    entity_id, _sep, field = key.rpartition(".")
-                    engine.update_state(entity_id, value, field=field)
-            engine.evaluate_all()
-            steps.append(simulation_step(engine, index=index))
+        options = data.get("reconciliation", {})
+        selectors = data.get("selectors")
+        metadata = data.get("semantic_metadata")
+        try:
+            validate_simulation_input(
+                timeline,
+                options,
+                projected_rule_targets=len({rule.target for rule in rules if rule.target}),
+                selector_memberships=selectors,
+                semantic_metadata=metadata,
+            )
+            steps = asyncio.run(
+                simulate_timeline(
+                    engine,
+                    timeline,
+                    reconciliation_options=options,
+                    selector_memberships=selectors,
+                    semantic_metadata=metadata,
+                    alerting_policy=data.get("alerting_policy"),
+                )
+            )
+        except (TypeError, ValueError) as err:
+            self._json({"message": str(err)}, HTTPStatus.BAD_REQUEST)
+            return
         self._json({"valid": True, "steps": steps, "errors": []})
 
     def _load_request_rules(self, data: dict[str, Any]) -> list[Any] | None:

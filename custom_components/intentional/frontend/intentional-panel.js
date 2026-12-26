@@ -70,6 +70,10 @@ class IntentionalPanel extends HTMLElement {
     this._worldRefreshTimer = null;
     this._simulation = null;
     this._timelineText = "[{\"states\":{}}]";
+    this._scenarioMode = "visual";
+    this._scenarioSteps = [newScenarioStep()];
+    this._scenarioSelectors = [];
+    this._simulationError = "";
     this._validateTimer = null;
     this._validationRequest = 0;
     this._previewRequest = 0;
@@ -577,27 +581,33 @@ class IntentionalPanel extends HTMLElement {
   }
 
   async _simulate() {
-    if (!(await this._validate())) return;
-    let timeline;
-    try {
-      timeline = JSON.parse(this._timelineText || "[]");
-      if (containsNonFiniteNumber(timeline)) throw new Error("non-finite numbers are not supported");
-    } catch (err) {
-      this._error = `Timeline JSON is invalid: ${err.message || err}`;
-      this._render();
-      return;
-    }
+    if (this._busy) return;
+    const runHadFocus = this.shadowRoot.activeElement?.dataset.action === "simulate";
     this._busy = true;
     this._simulation = null;
+    this._simulationError = "";
     this._render();
     try {
-      this._simulation = await this._api("POST", "simulate", { contents: this._candidateContents(), timeline });
-      this._error = "";
+      const localErrors = this._validateLocally();
+      if (localErrors.length) throw new Error(localErrors.join(" "));
+      const scenario = this._scenarioMode === "advanced"
+        ? parseSimulationJSON(this._timelineText)
+        : buildSimulationScenario(this._scenarioSteps, this._scenarioSelectors);
+      const contents = this._candidateContents();
+      const result = await this._api("POST", "simulate", { ...scenario, contents });
+      if (contents !== this._candidateContents()) {
+        throw new Error("The draft changed during simulation. Run it again for the current draft.");
+      }
+      if (result.valid === false) throw new Error(result.errors?.join("; ") || "Simulation failed.");
+      this._simulation = result;
     } catch (err) {
-      this._error = err.message || String(err);
+      this._simulationError = err.body?.errors?.join("; ") || err.message || String(err);
     } finally {
       this._busy = false;
       this._render();
+      if (runHadFocus && !this.shadowRoot.activeElement) {
+        this.shadowRoot.querySelector('[data-action="simulate"]')?.focus();
+      }
     }
   }
 
@@ -721,6 +731,10 @@ class IntentionalPanel extends HTMLElement {
     this._dirty = true;
     this._validation = proposal.merged_validation;
     this._timelineText = "[{\"states\":{}}]";
+    this._scenarioMode = "visual";
+    this._scenarioSteps = [newScenarioStep()];
+    this._scenarioSelectors = [];
+    this._simulationError = "";
     this._stage = "Checked";
     this._render();
   }
@@ -1892,12 +1906,56 @@ class IntentionalPanel extends HTMLElement {
       <details data-key="preview"><summary>Technical details</summary><pre>${escapeHtml(JSON.stringify(this._preview, null, 2))}</pre></details>`;
   }
 
+  _clearScenarioFeedback() {
+    if (!this._simulation && !this._simulationError) return;
+    this._simulation = null;
+    this._simulationError = "";
+    this._render();
+  }
+
+  _editScenario(button) {
+    const { action, step, group, index } = button.dataset;
+    const steps = this._scenarioSteps;
+    const rows = group ? steps[Number(step)][group] : this._scenarioSelectors;
+    if (action === "scenario-add-step") steps.push(newScenarioStep());
+    if (action === "scenario-remove-step" && steps.length > 1) steps.splice(Number(index), 1);
+    if (action === "scenario-add-row") rows.push({});
+    if (action === "scenario-remove-row") rows.splice(Number(index), 1);
+    this._simulation = null;
+    this._simulationError = "";
+    this._render();
+    if (action === "scenario-add-step" || action === "scenario-add-row") {
+      const key = action === "scenario-add-step" ? `step-${steps.length - 1}-advance`
+        : group ? `step-${step}-${group}-${rows.length - 1}-entity` : `selector-${rows.length - 1}-domain`;
+      this.shadowRoot.querySelector(`[data-focus-key="${key}"]`)?.focus();
+    } else {
+      const key = group ? `step-${step}-add-${group}` : "scenario-add-selector";
+      const selector = action === "scenario-remove-step"
+        ? '[data-action="scenario-add-step"]' : `[data-focus-key="${key}"]`;
+      this.shadowRoot.querySelector(selector)?.focus();
+    }
+  }
+
   _renderSimulation() {
-    return `
-      <label class="field"><span>Simulation timeline JSON</span><textarea class="small-textarea mono" data-timeline data-focus-key="simulation-timeline">${escapeHtml(this._timelineText)}</textarea></label>
-      <button class="secondary small" data-action="simulate">Run Simulation</button>
-      ${this._simulation ? `${renderSimulationSummary(this._simulation)}<details><summary>Raw simulation JSON</summary><pre>${escapeHtml(JSON.stringify(this._simulation, null, 2))}</pre></details>` : `<div class="muted">Use simulation for after/hold timing before installing on the live instance.</div>`}
-    `;
+    const advanced = this._scenarioMode === "advanced";
+    return `<section class="scenario">
+      <h2>What-if simulation</h2>
+      <p class="muted">Use simulation for after/hold timing before installing on the live instance.</p>
+      <fieldset ${this._busy ? "disabled" : ""}>
+        <legend>Scenario inputs</legend>
+        <label class="field"><span>Input mode</span><select data-scenario-mode data-focus-key="scenario-mode">
+          <option value="visual" ${advanced ? "" : "selected"}>Visual builder</option>
+          <option value="advanced" ${advanced ? "selected" : ""}>Advanced JSON</option>
+        </select></label>
+        ${advanced ? `
+          <label class="field"><span>Simulation timeline array or request object</span><textarea class="small-textarea mono" data-timeline data-focus-key="simulation-timeline">${escapeHtml(this._timelineText)}</textarea></label>
+        ` : renderScenarioBuilder(this._scenarioSteps, this._scenarioSelectors)}
+      </fieldset>
+      <button class="secondary small" data-action="simulate" ${this._busy ? "disabled" : ""}>Run Simulation</button>
+      ${this._simulationError ? `<p class="error-box" role="alert">${escapeHtml(this._simulationError)}</p>` : ""}
+      <div role="status">${this._simulation ? "Simulation complete." : ""}</div>
+      ${this._simulation ? `${renderSimulationSummary(this._simulation)}<details><summary>Raw simulation JSON</summary><pre>${escapeHtml(JSON.stringify(this._simulation, null, 2))}</pre></details>` : ""}
+    </section>`;
   }
 
   _renderHistory() {
@@ -2034,7 +2092,22 @@ class IntentionalPanel extends HTMLElement {
       else this._selectedRuleContents = event.target.value;
       this._markDirty();
     });
-    listen(this.shadowRoot.querySelector("[data-timeline]"), "input", (event) => { this._timelineText = event.target.value; });
+    listen(this.shadowRoot.querySelector("[data-timeline]"), "input", (event) => {
+      this._timelineText = event.target.value;
+      this._clearScenarioFeedback();
+    });
+    listen(this.shadowRoot.querySelector("[data-scenario-mode]"), "change", (event) => {
+      this._scenarioMode = event.target.value;
+      this._clearScenarioFeedback();
+      this._render();
+    });
+    this.shadowRoot.querySelectorAll("[data-scenario-field]").forEach((input) => listen(input, "input", () => {
+      const { step, group, index, scenarioField } = input.dataset;
+      const model = step === undefined ? this._scenarioSelectors : this._scenarioSteps[Number(step)];
+      const row = group ? model[group][Number(index)] : step === undefined ? model[Number(index)] : model;
+      row[scenarioField] = input.type === "checkbox" ? input.checked : input.value;
+      this._clearScenarioFeedback();
+    }));
     listen(this.shadowRoot.querySelector("[data-policy-yaml]"), "input", (event) => {
       this._policyContents = event.target.value;
       this._policyStage = "Draft";
@@ -2206,6 +2279,7 @@ class IntentionalPanel extends HTMLElement {
       this._render();
     }
     if (action === "simulate") this._simulate();
+    if (action.startsWith("scenario-")) this._editScenario(button);
     if (action === "migration-discover") this._discoverMigrations();
     if (action === "migration-propose") this._proposeMigration();
     if (action === "migration-add") this._addMigrationProposal();
@@ -3308,6 +3382,159 @@ function draftStageTransition(stage, event) {
 function candidateFingerprint(contents) { let hash = 2166136261; for (const char of String(contents)) { hash ^= char.charCodeAt(0); hash = Math.imul(hash, 16777619); } return (hash >>> 0).toString(16); }
 function formatValue(value) { return value && typeof value === "object" ? Object.entries(value).map(([key, item]) => `${key}: ${typeof item === "object" ? JSON.stringify(item) : item}`).join(", ") : String(value ?? "unknown"); }
 function formatTimestamp(value) { if (!value) return "Previous version"; const date = new Date(value); return Number.isNaN(date.valueOf()) ? String(value) : date.toLocaleString(); }
+function newScenarioStep() {
+  return { advance: "", time: "", reject: false, states: [], actual: [] };
+}
+
+function parseSimulationJSON(text) {
+  const request = JSON.parse(text.trim() || "[]");
+  if (containsNonFiniteNumber(request)) throw new Error("Non-finite numbers are unsupported.");
+  if (Array.isArray(request)) return { timeline: request };
+  if (!Array.isArray(request?.timeline)) throw new Error("Enter a timeline array or an object with a timeline array.");
+  return request;
+}
+
+function buildSimulationScenario(steps, memberships) {
+  const entityPattern = /^[a-z0-9_]+\.[a-z0-9_]+$/;
+  const list = (value) => (value || "").split(",").map((item) => item.trim()).filter(Boolean);
+  const timeline = steps.map((step, index) => {
+    const prefix = `Step ${index + 1}`;
+    const advance = Number(step.advance);
+    if (!/^\d*$/.test(step.advance) || !Number.isSafeInteger(advance)) {
+      throw new Error(`${prefix}: enter a non-negative whole number of milliseconds.`);
+    }
+    const result = {};
+    if (advance) result.advance_ms = advance;
+    if (step.time) result.time_of_day = step.time;
+    if (step.reject) result.reject_calls = true;
+    const states = new Map();
+    for (const row of step.states) {
+      const entity = row.entity?.trim();
+      const field = row.field?.trim() || "state";
+      if (!entityPattern.test(entity) || !/^[a-zA-Z0-9_]+$/.test(field) || row.value === undefined || row.value === "") {
+        throw new Error(`${prefix}: each condition input requires an entity ID and value.`);
+      }
+      const key = `${entity}.${field}`;
+      if (states.has(key)) throw new Error(`${prefix}: duplicate condition input ${key}.`);
+      let value = row.value;
+      if (row.json) {
+        try {
+          value = JSON.parse(value);
+        } catch {
+          throw new Error(`${prefix}: invalid JSON value for ${key}.`);
+        }
+      }
+      if (containsNonFiniteNumber(value)) throw new Error(`${prefix}: non-finite value for ${key}.`);
+      states.set(key, value);
+    }
+    if (states.size) result.states = Object.fromEntries(states);
+    const actual = new Map();
+    for (const row of step.actual) {
+      const entity = row.entity?.trim();
+      if (!entityPattern.test(entity) || !row.value?.trim()) {
+        throw new Error(`${prefix}: each Target input requires an entity ID and state.`);
+      }
+      if (actual.has(entity)) throw new Error(`${prefix}: duplicate Target input ${entity}.`);
+      actual.set(entity, { state: row.value, ...(row.manual ? { user_id: "simulation-user" } : {}) });
+    }
+    if (actual.size) result.actual = Object.fromEntries(actual);
+    return result;
+  });
+  const selectors = memberships.map((row, index) => {
+    const selector = Object.fromEntries(["domain", "area", "label", "device", "entity", "purpose"]
+      .map((key) => [key, row[key]?.trim()]).filter(([, value]) => value));
+    const targets = list(row.targets);
+    if (!Object.keys(selector).length || targets.some((target) => !entityPattern.test(target))) {
+      throw new Error(`Selector ${index + 1}: enter a filter and valid Target IDs, or leave Target IDs empty for zero matches.`);
+    }
+    return { selector, targets };
+  });
+  return { timeline, ...(selectors.length ? { selectors } : {}) };
+}
+
+function scenarioInput(label, name, model, key, attrs, type = "text", extra = "") {
+  const value = type === "checkbox"
+    ? (model[name] ? "checked" : "")
+    : `value="${escapeHtml(model[name] || "")}"`;
+  return `<label class="field"><span>${label}</span><input type="${type}" ${value} ${attrs}
+    data-scenario-field="${name}" data-focus-key="${key}-${name}" ${extra}></label>`;
+}
+
+function renderScenarioBuilder(steps, selectors) {
+  return `${steps.map((step, index) => {
+    const key = `step-${index}`;
+    const attrs = `data-step="${index}"`;
+    const rows = (group, heading, valueLabel, addLabel) => `<div class="scenario-group">
+      ${step[group].map((row, rowIndex) => {
+        const rowAttrs = `${attrs} data-group="${group}" data-index="${rowIndex}"`;
+        const rowKey = `${key}-${group}-${rowIndex}`;
+        return `<fieldset class="scenario-row"><legend>${heading} ${rowIndex + 1}</legend>
+          ${scenarioInput("Entity ID", "entity", row, rowKey, rowAttrs)}
+          ${group === "states" ? scenarioInput("Field (defaults to state)", "field", row, rowKey, rowAttrs) : ""}
+          ${scenarioInput(valueLabel, "value", row, rowKey, rowAttrs)}
+          ${group === "states"
+            ? scenarioInput("Value is JSON", "json", row, rowKey, rowAttrs, "checkbox")
+            : scenarioInput("Simulate manual control", "manual", row, rowKey, rowAttrs, "checkbox")}
+          <button class="secondary small" data-action="scenario-remove-row" ${rowAttrs} aria-label="Remove ${heading.toLowerCase()} ${rowIndex + 1} from step ${index + 1}">Remove</button>
+        </fieldset>`;
+      }).join("")}
+      <button class="secondary small" data-action="scenario-add-row" ${attrs} data-group="${group}" data-focus-key="${key}-add-${group}">${addLabel}</button>
+    </div>`;
+    return `<fieldset class="scenario-step"><legend>Step ${index + 1}</legend>
+      <div class="scenario-row">
+        ${scenarioInput("Advance (ms)", "advance", step, key, attrs, "number", 'min="0" step="1"')}
+        ${scenarioInput("Local time", "time", step, key, attrs, "time")}
+        ${scenarioInput("Reject service calls", "reject", step, key, attrs, "checkbox")}
+      </div>
+      ${rows("states", "Condition input", "Value", "Add condition input")}
+      ${rows("actual", "Target state", "State", "Add Target state")}
+      ${steps.length > 1 ? `<button class="secondary small" data-action="scenario-remove-step" data-index="${index}">Remove step ${index + 1}</button>` : ""}
+    </fieldset>`;
+  }).join("")}
+  <button class="secondary small" data-action="scenario-add-step" ${steps.length >= 500 ? "disabled" : ""}>Add step</button>
+  <details data-key="scenario-selectors"><summary>Selector memberships</summary>
+    ${selectors.map((row, index) => {
+      const attrs = `data-index="${index}"`;
+      const key = `selector-${index}`;
+      return `<fieldset class="scenario-row"><legend>Selector ${index + 1}</legend>
+        ${["domain", "area", "label", "device", "entity", "purpose"].map((filter) =>
+          scenarioInput(filter[0].toUpperCase() + filter.slice(1), filter, row, key, attrs)
+        ).join("")}
+        ${scenarioInput("Target IDs (comma-separated, blank for no matches)", "targets", row, key, attrs)}
+        <button class="secondary small" data-action="scenario-remove-row" ${attrs} aria-label="Remove selector ${index + 1}">Remove</button>
+      </fieldset>`;
+    }).join("")}
+    <button class="secondary small" data-action="scenario-add-row" data-focus-key="scenario-add-selector">Add selector membership</button>
+  </details>`;
+}
+
+function renderSimulationImpact(steps) {
+  let previous = new Map();
+  const value = (snapshot) => snapshot == null ? "—" : escapeHtml(JSON.stringify(snapshot));
+  return steps.map((step, index) => {
+    const targets = new Map((step.targets || []).map((target) => [target.target, target]));
+    const names = new Set([...targets.keys(), ...previous.keys()]);
+    const rows = [...names].map((name) => {
+      const target = targets.get(name);
+      return `<tr><th scope="row">${escapeHtml(name)}</th><td>${value(previous.get(name)?.desired)}</td>
+        <td>${value(target?.desired)}</td><td>${value(target?.actual)}</td>
+        <td>${target?.manual_override ? "Manual override" : "—"}</td></tr>`;
+    }).join("");
+    previous = targets;
+    const failures = (step.calls || []).filter((call) => call.rejected);
+    const eventFailures = (step.events || []).filter((event) => event.kind === "service_failed");
+    return `<details data-key="scenario-impact-${index}"><summary>Step ${index + 1} · ${escapeHtml(step.now_ms ?? 0)} ms ·
+      ${names.size} Targets${failures.length || eventFailures.length ? " · Service failure" : ""}</summary>
+      ${rows ? `<div class="scenario-table" tabindex="0" role="region" aria-label="Step ${index + 1} Target impact">
+        <table><thead><tr><th scope="col">Target</th><th scope="col">Desired before</th><th scope="col">Desired after</th>
+        <th scope="col">Observed state</th><th scope="col">Override</th></tr></thead><tbody>${rows}</tbody></table>
+      </div>` : "<p>No Target consequences.</p>"}
+      ${failures.length ? `<ul>${failures.map((call) => `<li>Rejected call: ${escapeHtml(call.domain)}.${escapeHtml(call.service)} ${value(call.data?.entity_id)}</li>`).join("")}</ul>` : ""}
+      ${eventFailures.length ? `<ul>${eventFailures.map((event) => `<li>Service failed for ${escapeHtml(event.target)}.</li>`).join("")}</ul>` : ""}
+    </details>`;
+  }).join("");
+}
+
 function renderSimulationSummary(result) {
   const steps = result?.steps || [];
   const active = steps.reduce((count, step) => count + (step.active_rules?.length || 0), 0);
@@ -3320,7 +3547,7 @@ function renderSimulationSummary(result) {
   const routed = steps.reduce((count, step) => count + (step.alert_routes?.length || 0), 0);
   const restarts = steps.filter((step) => step.checkpoint === "restart").length;
   const suppressed = steps.reduce((count, step) => count + (step.acknowledged_instance_ids?.length || 0) + (step.silenced_instance_ids?.length || 0), 0);
-  return `<div class="simulation-results"><div class="consequences"><strong>${steps.length} timeline step${steps.length === 1 ? "" : "s"}</strong><p>${active} active Rule observations across the timeline.</p></div><section><h3>Targets</h3><p>${targets.length ? `${targets.length} Target projection${targets.length === 1 ? "" : "s"}.` : "No Target consequences."}</p></section><section><h3>Effects</h3><p>${effects.length ? `${effects.length} Effect${effects.length === 1 ? "" : "s"} would fire.` : "No Effects."}</p></section><section><h3>Alert consequences</h3>${alerts.length ? `<ul>${alerts.map((alert) => `<li>Step ${alert.step}: <strong>${escapeHtml(alert.name || "Alert")}</strong> is ${escapeHtml(alert.state || "unknown")}${alert.evaluation_status ? ` (${escapeHtml(alert.evaluation_status)} evidence)` : ""}</li>`).join("")}</ul>` : `<p>No Alert consequences.</p>`}</section><section><h3>Alert transitions</h3>${transitions.length ? `<ul>${transitions.map((transition) => `<li>Step ${transition.step}: ${escapeHtml(transition.name || "Alert")} &rarr; ${escapeHtml(transition.to || "unknown")}${transition.reason ? ` (${escapeHtml(transition.reason)})` : ""}</li>`).join("")}</ul>` : `<p>No Alert transitions.</p>`}</section><section><h3>Routing and suppression</h3><p>${routed} routed Alert projection${routed === 1 ? "" : "s"}; ${suppressed} acknowledged or Silenced projection${suppressed === 1 ? "" : "s"}.</p></section><section><h3>Notification delivery</h3><p>${obligations.length} durable obligation projection${obligations.length === 1 ? "" : "s"}; ${receiverCalls.length} Receiver call${receiverCalls.length === 1 ? "" : "s"}; ${restarts} restart checkpoint${restarts === 1 ? "" : "s"}.</p>${receiverCalls.length ? `<ul>${receiverCalls.map((call) => `<li>Step ${call.step}: ${escapeHtml(call.message_kind || "notification")} ${escapeHtml(call.result || "unknown")}</li>`).join("")}</ul>` : ""}</section></div>`;
+  return `<div class="simulation-results"><div class="consequences"><strong>${steps.length} timeline step${steps.length === 1 ? "" : "s"}</strong><p>${active} active Rule observations across the timeline.</p></div><section><h3>Targets</h3><p>${targets.length ? `${targets.length} Target projection${targets.length === 1 ? "" : "s"}.` : "No Target consequences."}</p>${renderSimulationImpact(steps)}</section><section><h3>Effects</h3><p>${effects.length ? `${effects.length} Effect${effects.length === 1 ? "" : "s"} would fire.` : "No Effects."}</p></section><section><h3>Alert consequences</h3>${alerts.length ? `<ul>${alerts.map((alert) => `<li>Step ${alert.step}: <strong>${escapeHtml(alert.name || "Alert")}</strong> is ${escapeHtml(alert.state || "unknown")}${alert.evaluation_status ? ` (${escapeHtml(alert.evaluation_status)} evidence)` : ""}</li>`).join("")}</ul>` : `<p>No Alert consequences.</p>`}</section><section><h3>Alert transitions</h3>${transitions.length ? `<ul>${transitions.map((transition) => `<li>Step ${transition.step}: ${escapeHtml(transition.name || "Alert")} &rarr; ${escapeHtml(transition.to || "unknown")}${transition.reason ? ` (${escapeHtml(transition.reason)})` : ""}</li>`).join("")}</ul>` : `<p>No Alert transitions.</p>`}</section><section><h3>Routing and suppression</h3><p>${routed} routed Alert projection${routed === 1 ? "" : "s"}; ${suppressed} acknowledged or Silenced projection${suppressed === 1 ? "" : "s"}.</p></section><section><h3>Notification delivery</h3><p>${obligations.length} durable obligation projection${obligations.length === 1 ? "" : "s"}; ${receiverCalls.length} Receiver call${receiverCalls.length === 1 ? "" : "s"}; ${restarts} restart checkpoint${restarts === 1 ? "" : "s"}.</p>${receiverCalls.length ? `<ul>${receiverCalls.map((call) => `<li>Step ${call.step}: ${escapeHtml(call.message_kind || "notification")} ${escapeHtml(call.result || "unknown")}</li>`).join("")}</ul>` : ""}</section></div>`;
 }
 
 function renderDetailValues(values, formatter = String) {
@@ -3405,6 +3632,7 @@ function reconcileDom(current, next) {
       if (current.getAttribute(attr.name) !== attr.value) current.setAttribute(attr.name, attr.value);
     }
     if (["INPUT", "TEXTAREA"].includes(current.tagName)) {
+      if (current.hasAttribute("data-scenario-field") && current.type === "checkbox") current.checked = next.checked;
       if (current.getRootNode().activeElement !== current && current.value !== next.value) current.value = next.value;
       return;
     }
@@ -3523,6 +3751,13 @@ const styles = `
   .detail-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 18px; }
   .detail-values { margin: 10px 0 0; } .detail-values div { display: flex; justify-content: space-between; gap: 12px; padding: 5px 0; } .detail-values dt { color: var(--secondary-text-color); } .detail-values dd { margin: 0; text-align: right; }
   .audit-list { margin: 10px 0 0; padding-left: 22px; } .audit-list li { padding: 5px 0; } .audit-list span { display: block; color: var(--secondary-text-color); font-size: 12px; }
+  .scenario fieldset { min-inline-size: 0; margin: 8px 0; border: 1px solid var(--divider-color); border-radius: 6px; }
+  .scenario-row { display: flex; flex-wrap: wrap; align-items: end; gap: 8px; }
+  .scenario-row .field { flex: 1 1 130px; min-width: 0; margin: 0; }
+  .scenario-row input[type="checkbox"] { width: 20px; margin: 0; }
+  .scenario-group { margin: 8px 0; }
+  .scenario-table { overflow-x: auto; }
+  .scenario-table th, .scenario-table td { text-align: left; vertical-align: top; padding: 6px; overflow-wrap: anywhere; }
   .simulation-results > section { padding: 12px 0; border-top: 1px solid var(--divider-color); }
   .ledger { display: grid; gap: 8px; }
   .ledger-section { background: var(--card-background-color); padding-inline: 16px; border: 1px solid var(--divider-color); border-radius: 12px; min-width: 0; }
