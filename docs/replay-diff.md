@@ -59,7 +59,24 @@ actual snapshots at 100 per step, combined updates at 5,000, and projected
 targets at 200. Rule files and each alerting policy are capped at 128 KiB,
 8,000 YAML tokens, and 24 levels of nesting. Rules are limited to 100 declarations
 and target entries before expansion and 100 expanded rules afterwards.
-YAML tags, unquoted timestamps, anchors and aliases, scene definitions and includes, Home Assistant scene
+YAML tags, unquoted timestamps, anchors and aliases, duplicate rule mapping keys,
+YAML merge keys, scene definitions and includes, Home Assistant scene
 rules, and rule templates are rejected. Selector rules require resolvable
 membership from the supplied selectors or semantic metadata. Treat policy and
 rule files as local configuration from trusted sources.
+
+## Replay with alert annotation templates
+
+Add `--omit-alert-annotations` when either ruleset uses templates in
+`alert.annotations`. The Python `replay` function accepts
+`omit_alert_annotations=True`. This applies to alert mappings and alert lists
+in either top-level rule lists or `rules:` mappings across YAML documents.
+Replay checks the rule shapes and annotation size limits, then substitutes a
+fixed summary and blanks the remaining annotation values before simulation.
+This omits literal and templated text alike. Templates elsewhere still cause
+replay to reject the input.
+
+Text output reports the number of authored annotation values omitted on each
+side. JSON includes these counts under `omitted_alert_annotations`. Alert
+behavior and notification content cannot be compared in this mode. Matching
+counts or an empty diff do not establish alert equivalence.
