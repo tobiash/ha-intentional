@@ -51,7 +51,10 @@ into diagnostics or replay metadata.
 To make a recorder request, replace `--history FILE` with `--fetch` and set
 `HASS_URL` to the server origin and `HASS_TOKEN` to its bearer token through
 your environment. Prefer HTTPS for bearer token transport. The tool makes one
-GET, uses no proxies, follows no redirects and writes nothing to Home Assistant.
+GET, uses no proxies, follows no redirects and writes nothing to Home Assistant. When attributes are
+selected, the request disables significant-change filtering to include recorded
+attribute-only changes. The request extends the recorder's exclusive end by
+one microsecond, then capture discards rows after the requested inclusive end.
 Keep captured output local.
 
 Select 1–100 entities and a window from 1 ms through 7 days. Input is capped at
@@ -59,7 +62,10 @@ Select 1–100 entities and a window from 1 ms through 7 days. Input is capped a
 and 100 actual states per step, and 5,000 updates in total. Narrow the range or
 allowlist if a limit is exceeded.
 
-The latest sample at or before the start seeds each entity. Missing seeds fail
+The latest sample at or before the start seeds each entity's actual snapshot.
+Earlier available samples in the export can supply observed state and attributes
+when that snapshot is unavailable. A recorder response seeded with only an
+unavailable snapshot may lack those earlier values. Missing seeds fail
 by default. With `--allow-missing`, the tool reports the number of missing
 seeds on stderr and leaves those entities unset until their first sample.
 Purges, recorder exclusions, and gaps after a seed cannot be inferred. The
@@ -76,9 +82,13 @@ equals elapsed time rounded down to whole milliseconds. Distinct sub-millisecond
 events may therefore have a zero advance between them. `time_of_day` is the
 local `HH:MM` at each instant in the selected timezone, including DST changes.
 
-`states` contains observed `entity_id.state` and selected
-`entity_id.attribute` fields. Missing selected attributes are set to null so a
-previous value is cleared. `actual` contains the same snapshots as
-`{state, attributes}` entries for in-memory reconciliation. Keep the requested
-start and timezone separately if future playback needs to reconstruct dates
-or absolute timestamps from this request.
+`states` contains observed `entity_id.state`, `entity_id.availability`, and
+selected `entity_id.attribute` fields. Available samples set availability to
+`available` and clear missing selected attributes with null. The live adapter
+removes those keys. An `unknown` or `unavailable` sample updates availability
+only, preserving any earlier observed state and attributes. `actual` carries
+the recorded `{state, attributes}` snapshots for in-memory reconciliation,
+including raw unavailable states. The simulator infers change pulses from
+observed state updates, which can differ from live adapter pulses on recovery
+or event attribute changes. Keep the requested start and timezone separately
+if future playback needs to reconstruct dates or absolute timestamps.

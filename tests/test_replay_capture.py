@@ -129,3 +129,106 @@ def test_timeline_limit_is_enforced():
     ]
     with pytest.raises(ValueError, match="at most 500 steps"):
         replay.capture(history, {ENTITY: set()}, START, END, ZONE)
+
+
+def test_fetch_preserves_attribute_only_changes_and_inclusive_end(monkeypatch):
+    from datetime import timedelta
+    from urllib.parse import parse_qs, urlsplit
+
+    entity = "light.hall"
+    allowlist = {entity: {"brightness"}}
+    connection = MagicMock()
+    monkeypatch.setattr(replay.http.client, "HTTPSConnection", MagicMock(return_value=connection))
+    response = connection.getresponse.return_value.__enter__.return_value
+    response.status = 200
+
+    def recorder_payload(_limit):
+        path = connection.request.call_args.args[1]
+        query = parse_qs(urlsplit(path).query)
+        assert "no_attributes" not in query
+        exclusive_end = replay.instant(query["end_time"][0])
+        assert exclusive_end == END + timedelta(microseconds=1)
+        rows = [
+            (START, "on", 32),
+            (START + timedelta(minutes=1), "on", 96),
+            (END, "off", 0),
+        ]
+        if query.get("significant_changes_only") != ["0"]:
+            rows.pop(1)
+        return json.dumps(
+            [
+                [
+                    {
+                        "entity_id": entity,
+                        "state": state,
+                        "last_updated": at.isoformat(),
+                        "attributes": {"brightness": brightness},
+                    }
+                    for at, state, brightness in rows
+                    if at < exclusive_end
+                ]
+            ]
+        ).encode()
+
+    response.read.side_effect = recorder_payload
+    history = replay.fetch_history(
+        START,
+        END,
+        allowlist,
+        environment={"HASS_URL": "https://ha.example", "HASS_TOKEN": "fixture-token"},
+    )
+    history[0].append(
+        {
+            "entity_id": entity,
+            "state": "on",
+            "last_updated": (END + timedelta(microseconds=1)).isoformat(),
+            "attributes": {"brightness": 255},
+        }
+    )
+    result, _ = replay.capture(history, allowlist, START, END, ZONE)
+    assert [step["states"][f"{entity}.brightness"] for step in result["timeline"]] == [32, 96, 0]
+    assert sum(step["advance_ms"] for step in result["timeline"]) == 300_000
+
+
+@pytest.mark.parametrize("availability", ["unknown", "unavailable"])
+@pytest.mark.parametrize("at_start", [False, True])
+async def test_replay_preserves_observations_during_unavailability(availability, at_start):
+    from datetime import timedelta
+    from types import SimpleNamespace
+
+    from intentional.ha_adapter import sync_state_object_into_engine
+
+    entity = "light.hall"
+    history = [
+        [
+            {
+                "entity_id": entity,
+                "state": "on",
+                "attributes": {"brightness": 96},
+                "last_updated": (START - timedelta(minutes=1)).isoformat(),
+            },
+            {
+                "entity_id": entity,
+                "state": availability,
+                "last_updated": (START if at_start else END).isoformat(),
+            },
+        ]
+    ]
+    result, _ = replay.capture(history, {entity: {"brightness"}}, START, END, ZONE)
+    timeline = result["timeline"]
+    step = timeline[0 if at_start else -1]
+    assert step["actual"][entity]["state"] == availability
+    if not at_start:
+        assert step["states"] == {f"{entity}.availability": availability}
+
+    expected = Engine(clock_fn=lambda: 0)
+    for row in history[0]:
+        sync_state_object_into_engine(
+            expected,
+            SimpleNamespace(
+                entity_id=entity, state=row["state"], attributes=row.get("attributes", {})
+            ),
+        )
+    engine = Engine(clock_fn=lambda: 0)
+    await simulate_timeline(engine, timeline)
+    assert engine.state == expected.state

@@ -20,7 +20,7 @@ from intentional.simulation import MAX_ACTUAL_STATES_PER_STEP, validate_simulati
 MAX_BYTES = 8 * 1024 * 1024
 ENTITY = re.compile(r"[a-z0-9_]+\.[a-z0-9_]+", re.ASCII)
 ATTRIBUTE = re.compile(r"[a-z][a-z0-9_]{0,63}", re.ASCII)
-RESERVED = {"state", "changed", "triggered", "user_id", "context"}
+RESERVED = {"state", "changed", "triggered", "user_id", "context", "availability"}
 
 
 class CaptureError(ValueError):
@@ -50,6 +50,8 @@ def read_history(stream):
 
 
 def fetch_history(start, end, allowlist, *, environment=os.environ):
+    # Recorder uses an exclusive end; keep capture inclusive at microsecond precision.
+    recorder_end = end + timedelta(microseconds=1)
     try:
         origin = urlsplit(environment.get("HASS_URL", ""))
         token = environment.get("HASS_TOKEN", "")
@@ -74,9 +76,11 @@ def fetch_history(start, end, allowlist, *, environment=os.environ):
 
     query = {
         "filter_entity_id": ",".join(sorted(allowlist)),
-        "end_time": end.isoformat(),
+        "end_time": recorder_end.isoformat(),
     }
-    if not any(allowlist.values()):
+    if any(allowlist.values()):
+        query["significant_changes_only"] = "0"
+    else:
         query["no_attributes"] = "1"
     path = "/api/history/period/" + quote(start.isoformat(), safe="") + "?" + urlencode(query)
     try:
@@ -133,16 +137,30 @@ def collect(history, allowlist, end):
     return samples
 
 
+def observed_fields(entity, snapshot, attributes):
+    state = snapshot["state"]
+    availability = state.lower()
+    if availability in {"unknown", "unavailable"}:
+        return {f"{entity}.availability": availability}
+    return {
+        f"{entity}.state": state,
+        f"{entity}.availability": "available",
+        **{f"{entity}.{name}": snapshot["attributes"].get(name) for name in sorted(attributes)},
+    }
+
+
 def capture(history, allowlist, start, end, zone, *, allow_missing=False):
     samples = collect(history, allowlist, end)
     # Keep both boundary steps, including when there are no recorded changes.
     changes = {start: {}, end: {}}
+    initial_fields = {}
     missing = 0
     for entity in sorted(allowlist):
         baseline = None
         for at, snapshot in sorted(samples[entity].items()):
             if at <= start:
                 baseline = snapshot
+                initial_fields.update(observed_fields(entity, snapshot, allowlist[entity]))
             else:
                 changes.setdefault(at, {})[entity] = snapshot
         if baseline is None:
@@ -158,11 +176,10 @@ def capture(history, allowlist, start, end, zone, *, allow_missing=False):
     previous_ms = 0
     for at, snapshots in sorted(changes.items()):
         elapsed_ms = (at - start) // timedelta(milliseconds=1)
-        states = {}
-        for entity, snapshot in snapshots.items():
-            states[f"{entity}.state"] = snapshot["state"]
-            for name in sorted(allowlist[entity]):
-                states[f"{entity}.{name}"] = snapshot["attributes"].get(name)
+        states = initial_fields if at == start else {}
+        if at != start:
+            for entity, snapshot in snapshots.items():
+                states.update(observed_fields(entity, snapshot, allowlist[entity]))
         timeline.append(
             {
                 "advance_ms": elapsed_ms - previous_ms,
