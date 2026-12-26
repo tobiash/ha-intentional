@@ -1,0 +1,7 @@
+rules:
+  - id: hall
+    when: binary_sensor.hall_motion == 'on'
+    emit:
+      target: light.hall
+      set: {state: 'on', brightness: 90}
+      withdraw: {state: 'off'}
