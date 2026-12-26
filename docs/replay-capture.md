@@ -50,7 +50,7 @@ into diagnostics or replay metadata.
 
 To make a recorder request, replace `--history FILE` with `--fetch` and set
 `HASS_URL` to the server origin and `HASS_TOKEN` to its bearer token through
-your environment. Prefer HTTPS for bearer token transport. The tool makes one
+your environment. Enter the origin without spaces or control characters. Prefer HTTPS for bearer token transport. The tool makes one
 GET, uses no proxies, follows no redirects and writes nothing to Home Assistant. When attributes are
 selected, the request disables significant-change filtering to include recorded
 attribute-only changes. The request extends the recorder's exclusive end by
