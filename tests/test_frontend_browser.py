@@ -265,3 +265,97 @@ def test_waiting_rules_start_collapsed_and_back_restores_list_position(page):
     assert mode.input_value() == "Away"
     mode.select_option("Night")
     assert page.evaluate("panel._selectedRuleForm.conditions[0].value") == "Night"
+
+
+def test_devices_search_refresh_and_rule_return_preserve_context(page):
+    page.set_viewport_size({"width": 390, "height": 790})
+    page.evaluate("""() => {
+      hass.entities = {'light.desk': {device_id:'fixture'}, 'switch.desk': {device_id:'fixture'}};
+      hass.devices = {fixture: {name_by_user:'Desk fixture', area_id:'office'}};
+      hass.areas = {office: {name:'Office'}};
+      world.authored_rules.push({rule_id:'waiting', targets:['switch.desk'], active:false,
+        phase:'pending', for_remaining_ms:2000});
+      world.targets[0].manual_override = {remaining_ms:5000, fields:['state']};
+      panel.hass = hass;
+    }""")
+    entry = page.get_by_role("button", name="Browse devices")
+    entry.click()
+    search = page.get_by_role("searchbox", name="Search devices or entities")
+    search.fill("office fixture")
+    group = page.get_by_role("heading", name="Desk fixture · Office").locator("..")
+    assert group.locator("summary").count() == 2
+    group.get_by_text("switch.desk", exact=True).click()
+    assert group.get_by_text("Starts in 2s", exact=False).is_visible()
+
+    search.fill("desk lamp")
+    assert group.locator("summary").count() == 1
+    page.evaluate("""async () => {
+      hass.states['light.desk'].state = 'on';
+      await panel._refreshWorld();
+    }""")
+    assert search.evaluate("node => panel.shadowRoot.activeElement === node")
+    group.locator("summary").click()
+    assert group.get_by_text("Expires in 5s", exact=False).is_visible()
+    assert group.get_by_text("state: on, brightness_pct: 60", exact=True).is_visible()
+    rule = group.get_by_role("button", name="Keep the room comfortable").first
+    rule.click()
+    page.get_by_role("button", name="Back to devices").click()
+    assert search.input_value() == "desk lamp"
+    assert rule.evaluate("node => panel.shadowRoot.activeElement === node")
+    assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+    page.get_by_role("button", name="All rules").click()
+    assert entry.evaluate("node => panel.shadowRoot.activeElement === node")
+
+
+def test_devices_distinguish_live_state_from_matching_snapshot(page):
+    page.evaluate("""() => {
+      world.targets[0].actual = {state:'on'};
+      world.targets[0].plan_match = 'match';
+      hass.entities = {'light.desk': {name:'Task light', original_name:'Work light'}};
+      panel.hass = hass;
+    }""")
+    page.get_by_role("button", name="Browse devices").click()
+    search = page.get_by_role("searchbox", name="Search devices or entities")
+    target = page.locator(".device-target")
+    for term in ("Task light", "Work light"):
+        search.fill(term)
+        assert target.locator("summary").get_by_text("Desk lamp", exact=True).is_visible()
+    target.locator("summary").click()
+    assert target.get_by_text("Live state: Off", exact=False).is_visible()
+    assert target.get_by_text("Live Home Assistant state", exact=True).locator("..").inner_text() == (
+        "Live Home Assistant state\nOff"
+    )
+    assert target.get_by_text("State at last plan check", exact=True).locator("..").inner_text() == (
+        "State at last plan check\nOn"
+    )
+    assert target.get_by_text("Service plan at last check", exact=True).locator("..").inner_text() == (
+        "Service plan at last check\nMatched"
+    )
+
+
+def test_devices_label_retained_snapshot_when_live_entity_and_refresh_are_unavailable(page):
+    page.evaluate("""() => {
+      world.targets[0].actual = {state:'on'};
+      world.targets[0].plan_match = 'match';
+      panel.hass = hass;
+    }""")
+    page.get_by_role("button", name="Browse devices").click()
+    target = page.locator(".device-target")
+    target.locator("summary").click()
+    page.evaluate("""async () => {
+      const previous = api;
+      window.api = async (method, path, data) => {
+        if (path === 'world') throw new Error('Refresh failed');
+        return previous(method, path, data);
+      };
+      delete hass.states['light.desk'];
+      await panel._refreshWorld();
+    }""")
+    assert page.get_by_text("Showing the last Intentional snapshot.", exact=False).is_visible()
+    assert target.get_by_text("Live state: Unavailable", exact=False).is_visible()
+    assert target.get_by_text("Live Home Assistant state", exact=True).locator("..").inner_text() == (
+        "Live Home Assistant state\nUnavailable"
+    )
+    assert target.get_by_text("State at last plan check", exact=True).locator("..").inner_text() == (
+        "State at last plan check\nOn"
+    )
