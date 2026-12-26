@@ -5,6 +5,26 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.18.0] - 2026-12-26
+
+### Home Assistant panel
+
+- Browse devices by name, entity or area and compare live state with Intentional's desired values, field providers and overrides. (#1)
+- Build visual what-if scenarios to simulate draft rules with inputs, time changes and manual control. (#2)
+- Edit supported fields in complex storage rules while preserving surrounding YAML. Use the YAML editor for other changes. (#3)
+- Administrators can inspect recent target decisions and filter the device activity timeline by time and entity. History is bounded and kept in memory by default. Local persistence across restarts is opt-in. (#4, #10)
+- Inspect published rules for dependencies, overlaps, modifiers and entity references. (#7)
+- Review draft impact against current desired state, including changed targets, possible withdrawals and existing drift. The preview has limited runtime context. (#9)
+
+### Optional desktop tools
+
+These tools require a repository checkout and run locally.
+
+- Convert exported entity history into simulator replay inputs. (#5)
+- Check rules against assertions over bounded scenario sequences. (#6)
+- Compare baseline and candidate rules against the same captured timeline. (#8)
+- Review lighting preference suggestions inferred from local exports of repeated manual adjustments. Suggestions require manual review and have no LLM requirement. (#11)
+
 ## [0.17.0] - 2026-12-22
 
 ### Changed
