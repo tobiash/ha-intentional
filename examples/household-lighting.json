@@ -1,0 +1,37 @@
+{
+  "now": "2026-12-26T20:00:00+01:00",
+  "context": {
+    "room": "den",
+    "occupied": "input_boolean.den_occupied_session",
+    "activity": "reading",
+    "activity_helper": "input_select.den_activity",
+    "sleep": {"helper": "input_boolean.den_sleep", "active": true},
+    "guest": {"helper": "input_boolean.den_guest", "active": false}
+  },
+  "profiles": {
+    "maple": {"opt_in": true, "preferred": 20, "bounds": [10, 65]},
+    "birch": {"opt_in": true, "preferred": 70, "bounds": [30, 90]}
+  },
+  "zones": {
+    "shared": {
+      "lights": ["light.den_ceiling"],
+      "participants": ["maple", "birch"],
+      "bounds": [10, 90],
+      "sleep": [0, 40],
+      "guest": [30, 65]
+    },
+    "reading_chair": {
+      "lights": ["light.den_reading_lamp"],
+      "participants": ["birch"],
+      "bounds": [0, 100],
+      "sleep": [0, 75],
+      "guest": [0, 60]
+    }
+  },
+  "override": {
+    "zone": "reading_chair",
+    "timer": "timer.den_reading_override",
+    "brightness": 55,
+    "expires": "2026-12-26T20:10:00+01:00"
+  }
+}
