@@ -1201,10 +1201,16 @@ class IntentionalPanel extends HTMLElement {
     const runtime = projection?.reconciliation || {};
     const manual = projection?.manual_override;
     const desired = projection?.desired ?? target.record?.desired;
-    const observed = this._targetActual(target);
-    const actualValues = Object.fromEntries(Object.keys(desired || {}).filter(field => field !== "state"
-      && observed.attributes?.[field] != null).map(field => [field, observed.attributes[field]]));
-    const actual = [this._targetState(target, observed) || "Unknown", Object.keys(actualValues).length ? formatValue(actualValues) : ""].filter(Boolean).join(" · ");
+    const describeState = observed => {
+      const values = Object.fromEntries(Object.keys(desired || {}).filter(field => field !== "state"
+        && observed.attributes?.[field] != null).map(field => [field, observed.attributes[field]]));
+      return [this._targetState(target, observed) || "Unknown", Object.keys(values).length ? formatValue(values) : ""].filter(Boolean).join(" · ");
+    };
+    const live = target.liveState != null ? describeState(target.liveState) : "Unavailable";
+    const snapshot = projection?.actual ?? target.record?.actual;
+    const match = projection?.plan_match;
+    const planCheck = desired != null && match ? (projection.actual == null ? "Unconfirmed"
+      : match === "match" ? "Matched" : match === "mismatch" ? "Differed" : "Unconfirmed") : null;
     const contributing = new Set((projection?.fields || []).flatMap(field => [field.provider?.rule_id, ...(field.modifiers || []).map(item => item.rule_id)]).filter(Boolean));
     const fields = (projection?.fields || []).map(field => `<li><strong>${escapeHtml(field.field)}</strong>
       ${field.provider ? `<span>Set by ${this._ruleLink(field.provider.rule_id)}</span>` : ""}
@@ -1219,10 +1225,14 @@ class IntentionalPanel extends HTMLElement {
     ];
     return `<details class="device-target" data-key="device-target:${escapeHtml(id)}">
       <summary data-focus-key="device-summary:${escapeHtml(id)}"><strong>${escapeHtml(title)}</strong>
-        <span class="muted">${title === id ? "" : `${escapeHtml(id)} · `}${escapeHtml(actual)}${manual ? " · Manual control" : ""}</span>
+        <span class="muted">${title === id ? "" : `${escapeHtml(id)} · `}Live state: ${escapeHtml(live)}${manual ? " · Manual control" : ""}</span>
       </summary>
-      ${renderDetailValues([["Actual", actual], ["Desired", desired == null ? (this._world ? "No active desired state reported" : "Unavailable") : formatValue(desired)]])}
-      ${projection?.plan_match && desired != null ? `<p>${{match: "Matches the service plan", mismatch: "Differs from the service plan"}[projection.plan_match] || "Match unconfirmed"}</p>` : ""}
+      ${renderDetailValues([
+        ["Live Home Assistant state", live],
+        ["Desired state in snapshot", desired == null ? (this._world ? "No active desired state reported" : "Unavailable") : formatValue(desired)],
+        [projection?.actual != null ? "State at last plan check" : "Last reported state", snapshot == null ? null : describeState(snapshot)],
+        ["Service plan at last check", planCheck],
+      ])}
       ${manual ? `<p><strong>Manual override</strong> · ${escapeHtml(manual.resume === "until_vacant" ? `Until ${manual.vacancy_entity} is vacant for ${manual.vacancy_for_ms / 1000}s` : manual.resume === "activation" ? "Until dismissed activations end" : manual.remaining_ms == null ? "Until resumed" : `Expires ${formatRemaining(manual.remaining_ms)}`)}${manual.fields?.length ? ` · ${escapeHtml(manual.fields.join(", "))}` : ""}</p>` : ""}
       ${projection?.dismissed_rule_ids?.length ? `<p>Dismissed: ${projection.dismissed_rule_ids.map(ruleId => this._ruleLink(ruleId)).join(", ")}</p>` : ""}
       ${fields ? `<h3>Contributors by field</h3><ul class="evidence-list">${fields}</ul>` : target.record?.rule_id ? `<p>Contributor: ${this._ruleLink(target.record.rule_id)}</p>` : ""}
@@ -3396,13 +3406,13 @@ function buildDeviceGroups(world, rules, hass, search) {
     const areaId = entity?.area_id || device?.area_id;
     const area = areas[areaId]?.name || areaId;
     target.title = state?.attributes?.friendly_name || entity?.name || entity?.original_name || id;
-    target.actual = state || projection?.actual || target.record?.actual;
+    target.liveState = state;
     const phaseById = new Map((projection?.rules || []).map(rule => [rule.authored_rule_id || rule.rule_id, rule]));
     target.rules = target.rules.map(rule => ({ ...rule, targetStatus: phaseById.get(rule.id) }));
     for (const [id, phase] of phaseById) {
       if (!target.rules.some(rule => rule.id === id)) target.rules.push({ id, targetStatus: phase });
     }
-    const haystack = [id, target.title, deviceName, device?.name, device?.model, area, areas[device?.area_id]?.name].join(" ").toLocaleLowerCase();
+    const haystack = [id, target.title, entity?.name, entity?.original_name, deviceName, device?.name, device?.model, area, areas[device?.area_id]?.name].join(" ").toLocaleLowerCase();
     if (!terms.every(term => haystack.includes(term))) continue;
     if (!groups.has(key)) {
       const deviceArea = areas[device?.area_id]?.name || device?.area_id;
