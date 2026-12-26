@@ -198,6 +198,12 @@ Intentional does not create one entity per runtime intent or one control per
 target. Per-target manual override clearing remains available through the
 `intentional.clear` service with a `target` value.
 
+**Explore and edit.** [Browse devices](docs/device-explorer.md), [inspect published rules](docs/rule-inspector.md), or [edit supported fields in complex rules](docs/guided-fields.md).
+
+**Preview and investigate.** [Simulate a draft visually](docs/scenario-builder.md), [review draft impact](docs/draft-impact.md), or, as a Home Assistant administrator, inspect [decision history](docs/decision-log.md) and the [device activity timeline](docs/activity-timeline.md). History persistence is opt-in.
+
+**Optional desktop tools.** A repository checkout is required to [capture a replay](docs/replay-capture.md), [run bounded scenario checks](docs/scenario-checks.md), [compare replays](docs/replay-diff.md), or [review local lighting preference suggestions](docs/preference-learning.md).
+
 ## HTTP API
 
 All API endpoints use Home Assistant's normal bearer-token authentication:
