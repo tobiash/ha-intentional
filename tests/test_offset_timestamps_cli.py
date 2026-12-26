@@ -23,7 +23,7 @@ def write_json(path, data):
     return path
 
 
-def capture_args(history, start=DST_START):
+def capture_args(history, start=DST_START, end=DST_END):
     return [
         "--history",
         history,
@@ -32,14 +32,36 @@ def capture_args(history, start=DST_START):
         "--start",
         start,
         "--end",
-        DST_END,
+        end,
         "--timezone",
         "Europe/Berlin",
     ]
 
 
 @pytest.mark.parametrize("direct", [False, True])
-def test_recorder_precision_and_fall_back(tmp_path, direct):
+@pytest.mark.parametrize(
+    ("start", "end", "utc_start", "utc_update", "local_clocks"),
+    [
+        (
+            DST_START,
+            DST_END,
+            "2026-10-25T00:55:00",
+            "2026-10-25T01:00:00",
+            ["02:55", "02:00", "02:05"],
+        ),
+        (
+            "2026-03-29T01:55:00+01:00",
+            "2026-03-29T03:05:00+02:00",
+            "2026-03-29T00:55:00",
+            "2026-03-29T01:00:00",
+            ["01:55", "03:00", "03:05"],
+        ),
+    ],
+    ids=["fall-back", "spring-forward"],
+)
+def test_recorder_precision_across_dst(
+    tmp_path, direct, start, end, utc_start, utc_update, local_clocks
+):
     history = write_json(
         tmp_path / "history.json",
         [
@@ -47,27 +69,27 @@ def test_recorder_precision_and_fall_back(tmp_path, direct):
                 {
                     "entity_id": "light.test",
                     "state": "off",
-                    "last_changed": "2026-10-25T00:55:00+00:00",
+                    "last_changed": f"{utc_start}+00:00",
                 },
                 {
                     "entity_id": "light.test",
                     "state": "on",
-                    "last_updated": "2026-10-25T01:00:00.123456Z",
+                    "last_updated": f"{utc_update}.123456Z",
                 },
             ]
         ],
     )
-    result = invoke("replay_capture", *capture_args(history), direct=direct)
+    result = invoke("replay_capture", *capture_args(history, start, end), direct=direct)
     assert result.returncode == 0, result.stderr
     timeline = json.loads(result.stdout)["timeline"]
     assert [step["advance_ms"] for step in timeline] == [0, 300123, 299877]
-    assert [step["time_of_day"] for step in timeline] == ["02:55", "02:00", "02:05"]
+    assert [step["time_of_day"] for step in timeline] == local_clocks
     saved = write_json(tmp_path / "timeline.json", {"timeline": timeline})
     events = write_json(tmp_path / "events.json", [])
     result = invoke(
         "preference_learning",
         "--capture",
-        "2026-10-25T00:55:00Z",
+        f"{utc_start}Z",
         saved,
         "--events",
         events,
@@ -214,3 +236,31 @@ def test_preference_learning_rejects_overflow_without_local_clock(tmp_path):
     assert result.returncode == 2
     assert "timestamps" in result.stderr
     assert "Traceback" not in result.stderr
+
+
+@pytest.mark.parametrize(
+    "zone",
+    [
+        "/private/zone-marker",
+        "../private/zone-marker",
+        "Europe/../zone-marker",
+        "Missing/zone-marker",
+    ],
+)
+def test_preference_learning_hides_invalid_timezone(zone):
+    result = invoke(
+        "preference_learning",
+        "--capture",
+        "2026-01-15T20:55:00Z",
+        "timeline.json",
+        "--events",
+        "events.json",
+        "--target",
+        "light.test",
+        "--timezone",
+        zone,
+        direct=True,
+    )
+    assert result.returncode == 2
+    assert not result.stdout
+    assert result.stderr == "Select a valid installed IANA timezone.\n"

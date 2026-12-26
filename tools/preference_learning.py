@@ -310,6 +310,9 @@ def main():
     entities = targets | ({context[0]} if context else set())
     try:
         zone = ZoneInfo(args.timezone)
+    except (ValueError, ZoneInfoNotFoundError, OSError):
+        parser.exit(2, "Select a valid installed IANA timezone.\n")
+    try:
         captures = [
             Capture(start_ms(start), read_json(path), entities, zone)
             for start, path in args.capture
@@ -318,10 +321,8 @@ def main():
             read_json(args.events), captures, targets, zone, context
         )
         report, draft = review(targets, buckets, rejected, blocked, zone, context)
-    except (OSError, ZoneInfoNotFoundError, OverflowError, UnicodeError, json.JSONDecodeError):
-        parser.exit(
-            2, "Could not read the exports, timestamps or timezone. Check the input arguments.\n"
-        )
+    except (OSError, OverflowError, UnicodeError, json.JSONDecodeError):
+        parser.exit(2, "Could not read the exports or timestamps. Check the input arguments.\n")
     except ValueError as exc:
         parser.exit(2, f"{exc}\n")
     print(report, file=sys.stderr if args.draft else sys.stdout)
