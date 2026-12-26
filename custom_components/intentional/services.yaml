@@ -10,6 +10,11 @@ fire:
     Manually emit a user-authority intent for a target entity. Useful
     for triggering a light state from an automation, script, or button.
   fields:
+    dashboard_scope:
+      name: Dashboard scope
+      description: Administrator-only scoped adjustment. Supply area, domain, and/or group filters as an object, or an empty object for the unfiltered card. Requires one light state or brightness field, timed resume, and TTL of 300, 900, 1800, or 3600 seconds.
+      selector:
+        object:
     hold:
       name: Explicit hold
       description: Protect the requested fields against future ordinary and important rule activations. Protected authority still wins. Use timed or until_resumed.

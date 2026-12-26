@@ -25,6 +25,13 @@ const EMPTY_RULE = () => ({
   alerts: [],
 });
 
+const RULE_RECIPES = {
+  motion: { name: "Motion lighting", trigger: "Motion or occupancy sensor", reason: "Light the room while occupied" },
+  darkness: { name: "Darkness threshold", trigger: "Illuminance sensor", reason: "Light the room below the illuminance threshold", amount: "Threshold (lx)", defaultAmount: 50, min: 1, max: null },
+  tv: { name: "TV brightness cap", trigger: "TV", reason: "Limit light brightness while the TV is on", amount: "Maximum brightness (%)", defaultAmount: 40, min: 1, max: 100 },
+};
+const DIMMABLE_COLOR_MODES = new Set(["brightness", "color_temp", "hs", "xy", "rgb", "rgbw", "rgbww", "white"]);
+
 class IntentionalPanel extends HTMLElement {
   constructor() {
     super();
@@ -123,15 +130,18 @@ class IntentionalPanel extends HTMLElement {
     clearTimeout(this._validateTimer);
     this._worldRefreshTimer = null;
     this._activity = null;
+    this._repair = null;
     this._detached = true;
   }
 
   set hass(hass) {
     const previous = this._hass;
     this._hass = hass;
+    this._refreshRecipeChoices();
     if (previous?.user?.id !== hass?.user?.id || previous?.user?.is_admin !== hass?.user?.is_admin) {
       this._activity = null;
-      if (this._screen === "devices") this._render();
+      this._repair = null;
+      if (["devices", "inspection"].includes(this._screen)) this._render();
     }
     if (!this._loaded && hass) {
       this._loaded = true;
@@ -793,7 +803,10 @@ class IntentionalPanel extends HTMLElement {
   _newRule() {
     if (this._dirty && !confirm("Discard unsaved editor changes?")) return;
     if (this._editorMode === "document" && this._document) this._contents = this._document.contents;
-    const nextNumber = this._uniqueRules().length + 1;
+    const ids = new Set(this._uniqueRules().map(rule => rule.id));
+    let nextNumber = ids.size + 1;
+    while (ids.has(`new-rule-${nextNumber}`)) nextNumber += 1;
+    this._recipeName = "motion";
     this._selectedRuleId = "__new__";
     this._screen = "edit";
     this._selectedRuleForm = EMPTY_RULE();
@@ -801,6 +814,7 @@ class IntentionalPanel extends HTMLElement {
     this._selectedRuleForm.enabled = false;
     this._selectedRuleForm.reason = "Describe why this rule exists";
     this._selectedRuleContents = stringifyRule(this._selectedRuleForm);
+    this._recipeBaseline = this._selectedRuleContents;
     this._editorMode = "visual";
     this._visualModeError = "";
     this._formEdited = true;
@@ -809,6 +823,105 @@ class IntentionalPanel extends HTMLElement {
     this._preview = null;
     this._simulation = null;
     this._render();
+  }
+
+  _recipeChoices(name, role) {
+    const { states = {}, entities = {} } = this._hass || {};
+    return this._entityChoices().filter(({ id }) => {
+      const { state, attributes = {} } = states[id];
+      if (!/^[a-z0-9_]+\.[a-z0-9_]+$/.test(id) || ["unknown", "unavailable"].includes(state)) return false;
+      const domain = id.split(".")[0];
+      const type = attributes.device_class || entities[id]?.device_class || entities[id]?.original_device_class;
+      if (role === "light") {
+        const modes = attributes.supported_color_modes;
+        return domain === "light" && (name !== "tv" ||
+          (Array.isArray(modes) && modes.some(mode => DIMMABLE_COLOR_MODES.has(mode))));
+      }
+      if (name === "motion") return domain === "binary_sensor" && ["motion", "occupancy"].includes(type);
+      if (name === "darkness") return domain === "sensor" && type === "illuminance" &&
+        attributes.unit_of_measurement === "lx" && String(state).trim() !== "" && Number.isFinite(Number(state));
+      return domain === "media_player" && type === "tv";
+    });
+  }
+
+  _recipeOptions(role) {
+    const choices = this._recipeChoices(this._recipeName, role);
+    return [
+      ["", choices.length ? "Choose an entity" : "No eligible entities"],
+      ...choices.map(({ id, name }) => [id, name === id ? id : `${name} · ${id}`]),
+    ];
+  }
+
+  _refreshRecipeChoices() {
+    if (this._workspace !== "intent" || this._screen !== "edit" || this._selectedRuleId !== "__new__") return;
+    const controls = this.shadowRoot.querySelector('[data-editor-disclosure="recipes"][open]');
+    if (!controls) return;
+    let selectionLost = false;
+    for (const select of controls.querySelectorAll("[data-recipe-entity]")) {
+      const options = this._recipeOptions(select.dataset.recipeEntity);
+      if (options.length === select.options.length && options.every(([value, text], index) =>
+        select.options[index].value === value && select.options[index].textContent === text)) continue;
+      const selected = select.value;
+      select.replaceChildren(...options.map(([value, text]) => new Option(text, value)));
+      select.value = options.some(([value]) => value === selected) ? selected : "";
+      if (selected && !select.value) selectionLost = true;
+    }
+    if (selectionLost) controls.querySelector("[data-recipe-status]").textContent =
+      "An entity is no longer eligible. Choose another entity.";
+  }
+
+  _renderRuleRecipes() {
+    const name = this._recipeName;
+    const recipe = RULE_RECIPES[name];
+    const entitySelect = (role, label) =>
+      `<div class="field"><label for="recipe-${role}">${label}</label><select id="recipe-${role}" data-recipe-entity="${role}" required>
+        ${this._recipeOptions(role).map(([id, label]) => `<option value="${id}">${escapeHtml(label)}</option>`).join("")}
+      </select></div>`;
+    return `<details class="advanced editor-disclosure" data-editor-disclosure="recipes" data-focus-key="rule-recipes">
+      <summary>Starter recipes</summary>
+      <div class="form-grid">
+        <div class="field"><label for="rule-recipe-name">Recipe</label><select id="rule-recipe-name" data-recipe-name data-focus-key="recipe-name">
+          ${Object.entries(RULE_RECIPES).map(([id, item]) => `<option value="${id}" ${id === name ? "selected" : ""}>${item.name}</option>`).join("")}
+        </select></div>
+        ${entitySelect("trigger", recipe.trigger)}
+        ${entitySelect("light", name === "tv" ? "Dimmable light" : "Light")}
+        ${recipe.amount ? `<label class="field"><span>${recipe.amount}</span><input data-recipe-amount type="number" step="1" min="${recipe.min}" ${recipe.max === null ? "" : `max="${recipe.max}"`} value="${recipe.defaultAmount}" required></label>` : ""}
+      </div>
+      <button type="button" class="secondary" data-action="use-recipe">Fill rule draft</button>
+      <div role="status" data-recipe-status></div>
+    </details>`;
+  }
+
+  _useRuleRecipe(button) {
+    const controls = button.closest("details");
+    const inputs = [...controls.querySelectorAll("[required]")];
+    if (inputs.some(input => !input.reportValidity())) return;
+    const [trigger, light, amount] = inputs.map(input => input.value);
+    const name = this._recipeName;
+    if (!this._recipeChoices(name, "trigger").some(choice => choice.id === trigger) ||
+        !this._recipeChoices(name, "light").some(choice => choice.id === light)) {
+      this._refreshRecipeChoices();
+      return;
+    }
+    const current = this._selectedRuleForm;
+    if (stringifyRule(current) !== this._recipeBaseline && !confirm("Replace the current rule draft with this recipe?")) return;
+    const form = EMPTY_RULE();
+    form.id = current.id;
+    form.enabled = false;
+    form.reason = RULE_RECIPES[name].reason;
+    form.conditions = [{ entity: trigger, operator: name === "darkness" ? "lt" : "is", value: name === "darkness" ? String(Number(amount)) : "on" }];
+    form.intents[0].target = light;
+    if (name === "motion") {
+      form.holdMode = "after";
+      form.holdAfter = "2m";
+    }
+    if (name === "tv") form.intents[0].fields = [{ name: "brightness_pct", operator: "max", value: String(Number(amount)) }];
+    this._selectedRuleForm = form;
+    this._formEdited = true;
+    controls.open = false;
+    this._markDirty();
+    this._render({ replaceEditor: true });
+    this.shadowRoot.querySelector('[data-focus-key="field-id"]')?.focus();
   }
 
   _selectRule(ruleId, { render = true, keepDirty = false, screen = "detail" } = {}) {
@@ -1392,6 +1505,146 @@ class IntentionalPanel extends HTMLElement {
     if (!this._detached && this._screen === "inspection") this._render();
   }
 
+  async _scanRepair() {
+    if (this._screen !== "inspection" || !this._inspection || !this._document) return;
+    const run = { document: this._document, inspection: this._inspection, choices: new Map(), loading: true };
+    this._repair = run;
+    this._render();
+    try {
+      const result = await this._api("POST", "validate", {
+        contents: run.document.contents, repair_advisor: true,
+      });
+      run.spans = result.valid === true ? result.repair_spans : null;
+    } catch {
+      run.spans = null;
+    } finally {
+      run.loading = false;
+      if (this._activeRepair() === run) this._render();
+    }
+  }
+
+  _activeRepair() {
+    const run = this._repair;
+    return run && !this._detached && this._workspace === "intent" && this._screen === "inspection"
+      && run.document === this._document && run.inspection === this._inspection ? run : null;
+  }
+
+  async _repairEvidence(target) {
+    const run = this._activeRepair();
+    if (!run || this._hass?.user?.is_admin !== true
+        || !repairDependencies(run.inspection).get(target)?.output) return;
+    const evidence = { loading: true };
+    run.evidence = evidence;
+    this._render();
+    const until = Date.now();
+    const since = until - 3600000;
+    const params = new URLSearchParams({ target, limit: "50", since_ms: since, until_ms: until });
+    try {
+      const result = await this._api("GET", `decision_log?${params}`);
+      if (this._activeRepair() !== run || run.evidence !== evidence
+          || this._hass?.user?.is_admin !== true) return;
+      evidence.summary = summarizeRepairEvidence(result.events, target, since, until);
+      evidence.target = target;
+    } catch {
+      evidence.error = true;
+    } finally {
+      evidence.loading = false;
+      if (this._activeRepair() === run) this._render();
+    }
+  }
+
+  _renderRepair() {
+    if (!this._inspection) return "";
+    const run = this._activeRepair();
+    const dependencies = run ? repairDependencies(run.inspection) : new Map();
+    const findings = [...dependencies].filter(([id]) => repairState(this._hass, id));
+    const dynamicTargets = run?.inspection.inspection.some(rule => rule.dynamic_targets);
+    const outputs = [...dependencies].filter(([, ref]) => ref.output);
+    const stale = run && this._world?.rule_generation && this._world.rule_generation !== run.document.generation;
+    const evidence = this._hass?.user?.is_admin === true ? run?.evidence : null;
+    return `<section aria-labelledby="repair-heading">
+      <h3 id="repair-heading">Repair advisor</h3>
+      <button class="secondary" data-action="repair-scan" aria-disabled="${Boolean(run?.loading)}">Check references</button>
+      ${run?.loading ? '<p role="status">Checking published references…</p>' : run ? `
+        <p role="status">${findings.length ? `${findings.length} references need attention.` :
+          this._hass?.states ? "No unavailable or invisible authored references found." : "HA state snapshot unavailable."}</p>
+        ${findings.map(([id, ref]) => {
+          const spans = Object.hasOwn(run.spans || {}, id) ? run.spans[id] : [];
+          const options = repairCandidates(this._hass, id, spans, dependencies, dynamicTargets);
+          const key = `repair-replacement-${id}`;
+          return `<div>
+            <strong>${escapeHtml(id)}</strong> · ${repairState(this._hass, id)}
+            <p>${escapeHtml([...ref.rules].join(", "))}</p>
+            ${this._dirty ? '<p>Finish your unsaved draft before creating a repair draft.</p>' :
+              stale ? "<p>Reload the published rules before creating a repair draft.</p>" :
+              options.length ? `<p>Affected intent keys · ${spans.map(
+                span => escapeHtml(`${span.rule} (${span.fields.join(", ")})`)).join(", ")}</p>
+                <label for="${key}">Replacement for ${escapeHtml(id)}</label>
+                <select id="${key}" data-repair-choice="${escapeHtml(id)}"><option value="">Choose an entity</option>
+                  ${options.map(option => `<option value="${escapeHtml(option)}" ${run.choices.get(id) === option ? "selected" : ""}>${escapeHtml(option)}</option>`).join("")}
+                </select>
+                <button class="secondary" data-action="repair-draft" data-target="${escapeHtml(id)}" data-select="${key}">Create repair draft</button>` :
+                `<p>${!run.spans ? "Repair data unavailable." : spans.length && dynamicTargets
+                  ? "Target selectors may already control the replacement. Edit the YAML manually."
+                  : spans.length ? "No available replacement matches the required capabilities."
+                  : "This reference needs a manual YAML edit."}</p>`}
+          </div>`;
+        }).join("")}
+        ${findings.length ? `<button class="secondary" data-action="repair-editor">${this._dirty ? "Continue editing" : "Open YAML editor"}</button>` : ""}
+        <p role="status">${escapeHtml(run.message || "")}</p>
+        ${this._hass?.user?.is_admin === true && outputs.length ? `
+          <label for="repair-history-target">Recent evidence for target</label>
+          <select id="repair-history-target">
+            ${outputs.map(([id]) => `<option value="${escapeHtml(id)}" ${id === run.historyTarget ? "selected" : ""}>${escapeHtml(id)}</option>`).join("")}
+          </select>
+          <button class="secondary" data-action="repair-evidence">Check last hour</button>
+          <p role="status">${evidence?.loading ? "Checking recent evidence…" : evidence?.error ? "Decision history unavailable." :
+            evidence?.summary ? `${escapeHtml(evidence.target)} · ${escapeHtml(evidence.summary)}` : ""}</p>` : ""}
+      ` : ""}
+    </section>`;
+  }
+
+  _openRepairEditor(candidate) {
+    if (this._dirty) {
+      this._screen = "edit";
+      this._render();
+      this.shadowRoot.querySelector(".yaml-editor, [data-field]")?.focus();
+      return;
+    }
+    this._showDocument();
+    this._contents = candidate ?? this._contents;
+    if (candidate !== undefined) this._markDirty();
+    this._render({ replaceEditor: true });
+    this.shadowRoot.querySelector(".yaml-editor")?.focus();
+  }
+
+  _draftRepair(target, replacement) {
+    const run = this._activeRepair();
+    if (!run || this._dirty || this._busy ||
+        (this._world?.rule_generation && this._world.rule_generation !== run.document.generation)) return;
+    const spans = Object.hasOwn(run.spans || {}, target) ? run.spans[target] : [];
+    const dynamicTargets = run.inspection.inspection.some(rule => rule.dynamic_targets);
+    if (!repairState(this._hass, target) ||
+        !repairCandidates(this._hass, target, spans, repairDependencies(run.inspection), dynamicTargets).includes(replacement)) {
+      run.message = "Choose a currently available, compatible replacement.";
+      this._render();
+      return;
+    }
+    const source = Array.from(run.document.contents);
+    let nextStart = source.length;
+    for (const { start, end } of [...spans].sort((a, b) => b.start - a.start)) {
+      if (!Number.isInteger(start) || !Number.isInteger(end) || start < 0 || end <= start
+          || end > nextStart || ![target, `'${target}'`, `"${target}"`].includes(source.slice(start, end).join(""))) {
+        run.message = "Repair references could not be verified. Open the YAML editor to make changes.";
+        this._render();
+        return;
+      }
+      nextStart = start;
+      source.splice(start, end - start, replacement);
+    }
+    this._openRepairEditor(source.join(""));
+  }
+
   _renderInspection() {
     const result = this._inspection;
     const worldGeneration = this._world?.rule_generation;
@@ -1410,6 +1663,7 @@ class IntentionalPanel extends HTMLElement {
     return `<section class="overview rule-inspection">
       <button class="secondary" data-action="inspection-back">All rules</button>
       <h2 id="rule-inspection-title" tabindex="-1">Rule inspection</h2>
+      ${this._renderRepair()}
       <div class="actions">
         <label for="inspection-search">Search rules or entities</label>
         <input type="search" id="inspection-search" value="${escapeHtml(this._inspectionSearch)}">
@@ -1896,7 +2150,7 @@ class IntentionalPanel extends HTMLElement {
       <section class="card visual-editor editor-stack" data-form-root aria-label="Visual rule editor">
         ${this._renderEditBack()}
         <h2 class="editor-heading">${deviceIcon(target)}${escapeHtml(title)}</h2>
-        ${isNew ? settings : ""}
+        ${isNew ? this._renderRuleRecipes() + settings : ""}
         ${when || this._renderConditionSettings(form)}
         ${showTargets ? brightness || this._renderTargetSettings(form) : ""}
         ${!showTargets && alerts.length ? alertControls : ""}
@@ -2436,6 +2690,7 @@ class IntentionalPanel extends HTMLElement {
   _bindEvents(preserveEditor = false) {
     this._bindEntityPicker(preserveEditor);
     const listen = (node, event, callback) => { if (node) node[`on${event}`] = callback; };
+    listen(this.shadowRoot.querySelector('[data-editor-disclosure="recipes"]'), "toggle", () => this._refreshRecipeChoices());
     const activityFilters = this.shadowRoot.querySelector(".activity-filters");
     listen(activityFilters, "input", () => {
       this._activity.target = activityFilters.elements.target.value;
@@ -2446,6 +2701,9 @@ class IntentionalPanel extends HTMLElement {
       void this._loadActivity(activityFilters.elements.target.value, activityFilters.elements.hours.value);
     });
     listen(this.shadowRoot.querySelector("#inspection-search"), "input", event => { this._inspectionSearch = event.target.value; this._render(); });
+    for (const select of this.shadowRoot.querySelectorAll("[data-repair-choice]")) {
+      listen(select, "change", () => this._activeRepair()?.choices.set(select.dataset.repairChoice, select.value));
+    }
     listen(this.shadowRoot.querySelector("#inspection-filter"), "change", event => { this._inspectionFilter = event.target.value; this._render(); });
     listen(this.shadowRoot.querySelector("#device-search"), "input", event => { this._deviceSearch = event.target.value; this._render(); });
     listen(this.shadowRoot.querySelector('[data-rule-search]'), "input", event => { this._ruleSearch = event.target.value; this._render(); });
@@ -2563,6 +2821,15 @@ class IntentionalPanel extends HTMLElement {
     const form = this._selectedRuleForm;
     if (!form) return;
     const target = event.target;
+    const recipeControls = target.closest("[data-editor-disclosure=recipes]");
+    if (recipeControls) {
+      if (target.hasAttribute("data-recipe-entity")) recipeControls.querySelector("[data-recipe-status]").textContent = "";
+      if (event.type === "change" && target.hasAttribute("data-recipe-name")) {
+        this._recipeName = target.value;
+        this._render({ replaceEditor: true });
+      }
+      return;
+    }
     this._formEdited = true;
     if (target.dataset.field && !target.dataset.field.startsWith("alert")) {
       form[target.dataset.field] = target.dataset.field === "enabled" ? target.value === "true" : target.value;
@@ -2696,6 +2963,7 @@ class IntentionalPanel extends HTMLElement {
     if (action === "migration-add") this._addMigrationProposal();
     if (action === "rollback-apply") this._applyRollback();
     if (action === "new-rule") this._newRule();
+    if (action === "use-recipe") this._useRuleRecipe(button);
     if (action === "show-document") this._showDocument();
     if (action === "show-guided-fields") this._showGuidedFields();
     if (action === "guided-document") this._showGuidedDocument();
@@ -2733,7 +3001,20 @@ class IntentionalPanel extends HTMLElement {
       void this._inspectRules();
       this.shadowRoot.querySelector("#inspection-search").focus();
     }
+    if (action === "repair-scan" && !this._activeRepair()?.loading) void this._scanRepair();
+    if (action === "repair-evidence") {
+      const run = this._activeRepair();
+      if (run) {
+        run.historyTarget = this.shadowRoot.querySelector("#repair-history-target")?.value;
+        void this._repairEvidence(run.historyTarget);
+      }
+    }
+    if (action === "repair-draft") {
+      this._draftRepair(button.dataset.target, this.shadowRoot.getElementById(button.dataset.select)?.value);
+    }
+    if (action === "repair-editor" && this._activeRepair()) this._openRepairEditor();
     if (action === "inspection-back") {
+      this._repair = null;
       this._inspectionRequest = null;
       this._screen = "overview";
       this._render();
@@ -3498,7 +3779,7 @@ function appendRuleBlock(contents, replacement) {
   const source = String(contents || "");
   const block = String(replacement || "").trimEnd();
   if (!block) return source;
-  if (!source.trim() || source.trim() === "[]") return `${block}\n`;
+  if (!source) return `${block}\n`;
 
   let root = "";
   for (const line of source.split(/\r\n|[\r\n]/)) {
@@ -3787,6 +4068,59 @@ function buildRuleViewModels(rules, world, states) {
     const competing = [...new Map(targetProjections.flatMap(item => item.active_intents || item.rules || []).filter(item => item.rule_id && item.rule_id !== rule.id && !item.rule_id.startsWith(`${rule.id}:`) && !["inactive", "waiting"].includes(item.state)).map(item => [item.rule_id, item])).values()];
     return { ...rule, ...status, statusKnown, form, title: rule.reason || rule.id, reason: rule.reason || status.reason || "", group: rule.group || status.group || form.group, profile: rule.profile || status.profile || form.profile, targets, targetCount: targetIds.length, competing, history: targetProjections.flatMap((item) => item.reconciliation?.recent_history || item.recent_attempts || item.attempts || []).filter((item) => !item.rule_id || item.rule_id === rule.id).slice(0, 5), section: phase.section, phaseText: phase.text };
   });
+}
+
+function repairDependencies(inspection) {
+  const dependencies = new Map();
+  for (const { inputs, target, rule_id, effect_targets = [] } of inspection.inspection) {
+    for (const id of [...inputs, target, ...effect_targets]) {
+      if (!/^[a-z0-9_]+\.[a-z0-9_]+$/.test(id || "")) continue;
+      if (!dependencies.has(id)) dependencies.set(id, { rules: new Set(), output: false });
+      const entry = dependencies.get(id);
+      entry.rules.add(rule_id);
+      entry.output ||= id === target;
+    }
+  }
+  return dependencies;
+}
+
+function repairState(hass, id) {
+  if (!hass?.states) return "";
+  const entity = hass.states[id];
+  if (!entity) return hass.entities?.[id] ? "Registered · state not visible" : "Entity not visible";
+  return entity.state === "unavailable" ? "Unavailable" : "";
+}
+
+function repairCandidates(hass, id, spans, dependencies, dynamicTargets) {
+  if (dynamicTargets || !Array.isArray(spans) || !spans.length) return [];
+  const domain = id.split(".")[0];
+  const brightness = spans.some(span => span.fields.some(field => field.startsWith("brightness")));
+  return Object.entries(hass?.states || {}).filter(([candidate, state]) =>
+    candidate.startsWith(`${domain}.`) && /^[a-z0-9_]+\.[a-z0-9_]+$/.test(candidate)
+    && candidate !== id && !dependencies.has(candidate)
+    && ["on", "off"].includes(state.state)
+    && (!brightness || state.attributes?.supported_color_modes?.some(
+      mode => ["brightness", "color_temp", "hs", "xy", "rgb", "rgbw", "rgbww", "white"].includes(mode)
+    ))
+  ).map(([candidate]) => candidate).sort();
+}
+
+function summarizeRepairEvidence(events, target, since, until) {
+  if (!Array.isArray(events)) throw new Error("Invalid decision history");
+  const recent = events.slice(0, 50).filter(event => event?.target === target &&
+    Number.isInteger(event.timestamp_ms) && event.timestamp_ms >= since && event.timestamp_ms <= until);
+  const failures = recent.filter(event => event.kind === "service_failed").length;
+  const changes = recent.filter(event => event.kind === "cause_changed");
+  const providers = changes.sort((a, b) => a.timestamp_ms - b.timestamp_ms)
+    .map(event => event.source === "rule" ? event.rule_id : null);
+  const contention = providers.some((provider, i) => provider && providers[i + 1]
+    && provider !== providers[i + 1] && provider === providers[i + 2]);
+  return [
+    failures ? `${failures} recorded service failure${failures === 1 ? "" : "s"}` : "",
+    changes.length >= 3 ? `${changes.length} recorded control changes` : "",
+    contention ? "Possible contention between Intentional rules" : "",
+    ...(events.length >= 50 ? ["50-event limit reached"] : []),
+  ].filter(Boolean).join(" · ") || "No recurring control changes or service failures in this sample.";
 }
 
 function inspectionRows(result, world, states) {
