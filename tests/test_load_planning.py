@@ -123,3 +123,45 @@ def test_fixed_demand_limit_applies_before_solar():
     data["slots"][0].update(solar_w=10_000, fixed_w=4001)
     with pytest.raises(planner.PlanningError, match="fixed demand exceeds"):
         planner.optimize(planner.parse_problem(data))
+
+
+@pytest.mark.parametrize("suffix", ["+00:60", "-12:99", "+24:00", "+01:00:30", "+0100"])
+def test_rejects_invalid_clock_offsets(suffix):
+    data = json.loads((EXAMPLES / "solar-and-tariffs.json").read_text())
+    data["start"] = "2026-03-14T06:00:00" + suffix
+    with pytest.raises(planner.PlanningError, match="UTC offset"):
+        planner.parse_problem(data)
+
+
+@pytest.mark.parametrize(
+    "entity_id",
+    ["switch._a", "switch.a_", "_switch.a", "swi__tch.a", "switch.a__b", "switch." + "a" * 249],
+)
+def test_rejects_invalid_ha_entity_ids(entity_id):
+    data = json.loads((EXAMPLES / "solar-and-tariffs.json").read_text())
+    data["loads"][0]["entity_id"] = entity_id
+    with pytest.raises(planner.PlanningError, match="Home Assistant entity ID"):
+        planner.parse_problem(data)
+
+
+@pytest.mark.parametrize("length", [192, 248])
+def test_accepts_long_ha_entity_ids(length):
+    data = json.loads((EXAMPLES / "solar-and-tariffs.json").read_text())
+    entity_id = "switch." + "a" * length
+    data["loads"][0]["entity_id"] = entity_id
+    assert planner.parse_problem(data).loads[0].entity_id == entity_id
+
+
+def test_single_interruptible_load_handles_large_combinations(monkeypatch):
+    data = json.loads((EXAMPLES / "solar-and-tariffs.json").read_text())
+    slot = data["slots"][0]
+    data["slots"] = (
+        [dict(slot, import_rate="0.30")] * 16
+        + [dict(slot, import_rate="-0.10")] * 16
+        + [dict(slot, import_rate="0.00")] * 16
+    )
+    data["loads"] = [dict(data["loads"][0], duration=24, deadline=48)]
+    monkeypatch.setattr(planner, "MAX_STEPS", 0)
+    baseline, plan = planner.optimize(planner.parse_problem(data))
+    assert baseline == (tuple(range(24)),)
+    assert plan == (tuple(range(16, 40)),)

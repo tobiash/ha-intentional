@@ -16,6 +16,13 @@ MAX_LOADS = 8
 MAX_STEPS = 250_000
 MAX_BYTES = 64 * 1024
 MICRO = 1_000_000
+CLOCK_TIMESTAMP = re.compile(
+    r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}"
+    r"(?::[0-9]{2}(?:\.[0-9]{1,6})?)?(?:Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])"
+)
+# Match Home Assistant's slug grammar and maximum state entity ID length offline.
+ENTITY_ID = re.compile(r"(?!.+__)(?!_)[\da-z_]+(?<!_)\.(?!_)[\da-z_]+(?<!_)")
+MAX_ENTITY_ID_LENGTH = 255
 
 
 class PlanningError(ValueError):
@@ -80,9 +87,10 @@ def parse_problem(value):
     minutes = integer(data["slot_minutes"], 1, 60, "slot_minutes")
     slot_data = array(data["slots"], MAX_SLOTS, "slots")
     try:
-        start = datetime.fromisoformat(data["start"])
-        if start.utcoffset() is None:
+        timestamp = data["start"]
+        if not isinstance(timestamp, str) or not CLOCK_TIMESTAMP.fullmatch(timestamp):
             raise ValueError
+        start = datetime.fromisoformat(timestamp)
         start = start.astimezone(UTC)
         start + timedelta(minutes=len(slot_data) * minutes)
     except (TypeError, ValueError, OverflowError) as exc:
@@ -118,8 +126,10 @@ def parse_problem(value):
         label = f"loads[{index}]"
         item = record(item, "entity_id power_w duration earliest deadline contiguous noisy", label)
         entity_id = item["entity_id"]
-        if not isinstance(entity_id, str) or not re.fullmatch(
-            r"[a-z0-9_]{1,63}\.[a-z0-9_]{1,191}", entity_id
+        if (
+            not isinstance(entity_id, str)
+            or len(entity_id) > MAX_ENTITY_ID_LENGTH
+            or not ENTITY_ID.fullmatch(entity_id)
         ):
             raise PlanningError(f"{label}.entity_id must be a Home Assistant entity ID")
         if entity_id in seen:
@@ -140,13 +150,17 @@ def parse_problem(value):
     return Problem(start, minutes, currency, tuple(slots), tuple(loads))
 
 
-def placements(load, slots):
-    eligible = [
+def eligible_slots(load, slots):
+    return [
         index
         for index in range(load.earliest, load.deadline)
         if (not load.noisy or not slots[index].quiet)
         and slots[index].fixed_w + load.power_w <= slots[index].limit_w
     ]
+
+
+def placements(load, slots):
+    eligible = eligible_slots(load, slots)
     if not load.contiguous:
         return combinations(eligible, load.duration)
     return (
@@ -174,6 +188,17 @@ def optimize(problem):
     def slot_cost(index, watts):
         slot = slots[index]
         return max(0, watts - slot.solar_w) * slot.import_rate
+
+    if len(loads) == 1 and not loads[0].contiguous:
+        load = loads[0]
+        eligible = eligible_slots(load, slots)
+
+        def marginal_cost(index):
+            return slot_cost(index, demand[index] + load.power_w) - slot_cost(index, demand[index])
+
+        # Each chosen slot contributes independently. Stable sorting preserves tie order.
+        cheapest = sorted(eligible, key=marginal_cost)[: load.duration]
+        return (tuple(eligible[: load.duration]),), (tuple(sorted(cheapest)),)
 
     steps = 0
     chosen = []

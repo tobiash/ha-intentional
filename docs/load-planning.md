@@ -17,7 +17,7 @@ and can be copied from Home Assistant.
 ## Input
 
 The JSON object requires `start` (an ISO 8601 timestamp with an explicit UTC
-offset), `slot_minutes` (an integer from 1 to 60), `currency` (a three-letter
+offset such as `+01:00` or `Z`), `slot_minutes` (an integer from 1 to 60), `currency` (a three-letter
 uppercase code), `slots` and `loads`. Slots are consecutive, equal intervals
 of elapsed time. The output shows each slot's start in UTC.
 
@@ -59,7 +59,9 @@ The model does not cover startup surges, device safety requirements, batteries
 or variable load power. The CLI has no Home Assistant connection, device
 control or automation output.
 
-Search is bounded to 250,000 placement attempts. Exit code 0 returns a proven
+For one interruptible load, the planner selects the eligible slots with the
+lowest incremental cost directly. The general search is bounded to 250,000
+placement attempts. Exit code 0 returns a proven
 optimum. Exit code 2 reports invalid input, infeasibility or search exhaustion
 on stderr. Infeasibility identifies a fixed-demand violation, a load with no
 individual placement or a joint conflict. Search exhaustion leaves optimality
