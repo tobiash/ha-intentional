@@ -110,12 +110,21 @@ async def test_sleep_mode_drafts_can_coexist(spec):
 
 
 async def test_ha_object_ids(spec):
-    spec["zones"]["shared"]["lights"] = ["light.1__ceiling"]
-    spec["context"]["occupied"] = "input_boolean.1__occupied"
+    spec["zones"]["shared"]["lights"] = ["light.1_ceiling"]
+    spec["context"]["occupied"] = "input_boolean.1_occupied"
     spec["context"]["sleep"]["helper"] = "input_boolean.true"
-    spec["override"]["timer"] = "timer.1__override"
+    spec["override"]["timer"] = "timer.1_override"
     await plan(spec)
-    for invalid in ("light._ceiling", "light.ceiling_", "light.Ceiling"):
+    for invalid in ("light._ceiling", "light.ceiling_", "light.Ceiling", "light.1__ceiling"):
         spec["zones"]["shared"]["lights"] = [invalid]
         with pytest.raises(CheckInputError, match="invalid light entity"):
             await plan(spec)
+
+    spec["zones"]["shared"]["lights"] = ["light.1_ceiling"]
+    spec["context"]["occupied"] = "input_boolean.1__occupied"
+    with pytest.raises(CheckInputError, match="invalid helper entity"):
+        await plan(spec)
+    spec["context"]["occupied"] = "input_boolean.1_occupied"
+    spec["override"]["timer"] = "timer.1__override"
+    with pytest.raises(CheckInputError, match="invalid override timer"):
+        await plan(spec)

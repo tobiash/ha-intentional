@@ -19,7 +19,7 @@ from tools.scenario_checks import CheckInputError, fields, integer, read_json
 
 NAME = r"[a-z][a-z0-9_]{0,47}"
 # Match Home Assistant core's object ID grammar without importing HA.
-OBJECT_ID = r"(?!_)[\da-z_]+(?<!_)"
+OBJECT_ID = r"[\da-z]+(?:_[\da-z]+)*"
 
 
 def identifier(value, pattern, label):
