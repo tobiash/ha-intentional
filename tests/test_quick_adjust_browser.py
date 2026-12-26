@@ -77,3 +77,33 @@ def test_quick_adjust_blocks_stale_or_unauthorized_requests(page):
     assert page.get_by_role("button", name="Apply adjustment").is_disabled()
     page.evaluate("card._applyAdjustment()")
     assert page.evaluate("services") == []
+
+
+def test_quick_adjust_choices_follow_current_advertised_fields(page):
+    page.evaluate("""async () => {
+      hass.user = {is_admin: true};
+      payload.targets[0].manual_override = null;
+      payload.capabilities.quick_adjust = {'light.a': ['state']};
+      card.setConfig({display:'inline',area:'living'});
+      await card._refresh();
+    }""")
+    page.get_by_label("Light", exact=True).select_option("light.a")
+    adjustment = page.get_by_label("Adjustment", exact=True)
+    adjustment.select_option("off")
+    page.get_by_label("Duration", exact=True).select_option("5")
+    apply = page.get_by_role("button", name="Apply adjustment")
+    assert apply.is_enabled()
+
+    page.evaluate("""async () => {
+      payload.capabilities.quick_adjust = {'light.a': ['brightness_pct']};
+      await card._refresh();
+    }""")
+    assert adjustment.locator("option").evaluate_all("(options) => options.map(o => o.value)") == [
+        "",
+        "brightness",
+    ]
+    assert apply.is_disabled()
+    adjustment.select_option("brightness")
+    page.get_by_label("Brightness (%)", exact=True).fill("35")
+    apply.click()
+    assert page.evaluate("services[0][2].brightness_pct") == 35

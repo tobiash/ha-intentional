@@ -201,6 +201,11 @@ class IntentionalCard extends HTMLElement {
     const targets = this._data.targets.filter(row => Object.hasOwn(available, row.target));
     const {light, change, duration, brightness} = this._adjust;
     const target = targets.find(row => row.target === light);
+    const fields = target ? available[light] : [];
+    const choices = [
+      ...(fields.includes("state") ? ["on", "off"] : []),
+      ...(fields.includes("brightness_pct") ? ["brightness"] : []),
+    ];
     const blocked = target?.manual_override || target?.dismissed_rule_ids?.length;
     const option = (value, label, selected) => `<option value="${esc(value)}" ${selected === value ? "selected" : ""}>${esc(label)}</option>`;
     const select = (field, options, selected, disabled) => `<div class="adjust-field"><label for="adjust-${field}">${esc(words[field])}</label><select id="adjust-${field}" data-adjust="${field}" required ${disabled ? "disabled" : ""}>${option("", words.choose, selected)}${options}</select></div>`;
@@ -208,10 +213,10 @@ class IntentionalCard extends HTMLElement {
     return `<section class="adjust"><strong>${esc(words.title)}</strong>
       ${!targets.length ? `<p class="note">${esc(words.unavailable)}</p>` : `<form id="quick-adjust">
         ${select("light", targets.map(row => option(row.target, row.name ? `${row.name} (${row.target})` : row.target, light)).join(""), light, !ready)}
-        ${select("change", target ? ["on", "off", ...(available[light].includes("brightness_pct") ? ["brightness"] : [])].map(value => option(value, value === "brightness" ? words.brightness : this._t(value), change)).join("") : "", change, !ready || !target || blocked)}
-        ${change === "brightness" && target && available[light].includes("brightness_pct") ? `<label>${esc(words.brightness)}<input data-adjust="brightness" type="number" min="1" max="100" step="1" required value="${esc(brightness || "")}" ${!ready || blocked ? "disabled" : ""}></label>` : ""}
+        ${select("change", choices.map(value => option(value, value === "brightness" ? words.brightness : this._t(value), change)).join(""), change, !ready || !target || blocked)}
+        ${change === "brightness" && choices.includes(change) ? `<label>${esc(words.brightness)}<input data-adjust="brightness" type="number" min="1" max="100" step="1" required value="${esc(brightness || "")}" ${!ready || blocked ? "disabled" : ""}></label>` : ""}
         ${select("duration", ADJUST_MINUTES.map(value => option(String(value), value + " " + words.minutes, duration)).join(""), duration, !ready || !target || blocked)}
-        <button data-adjust="submit" type="submit" ${!ready || !target || blocked || !change || !duration ? "disabled" : ""}>${esc(words.apply)}</button>
+        <button data-adjust="submit" type="submit" ${!ready || !target || blocked || !choices.includes(change) || !duration ? "disabled" : ""}>${esc(words.apply)}</button>
       </form><p class="note">${esc(words[blocked ? "override" : ready ? "precedence" : "unavailable"])}</p>`}
       <div role="status">${this._adjustStatus ? esc(words[this._adjustStatus]) : ""}</div></section>`;
   }

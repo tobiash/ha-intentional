@@ -20,6 +20,7 @@ from homeassistant.exceptions import HomeAssistantError, Unauthorized  # noqa: E
 from pytest_homeassistant_custom_component.common import MockConfigEntry  # noqa: E402
 
 from custom_components.intentional._engine.intent import Authority  # noqa: E402
+from custom_components.intentional._engine.target_policy import TargetPolicy  # noqa: E402
 from custom_components.intentional._engine.yaml_loader import Rule  # noqa: E402
 from custom_components.intentional.api import (  # noqa: E402
     IntentionalPresentationView,
@@ -140,3 +141,61 @@ async def test_scoped_fire_preserves_existing_timed_and_hold_contract(
     with pytest.raises(HomeAssistantError, match="already has"):
         await fire(payload)
     assert engine.list_active_user_intents("light.test") == [intent]
+
+
+@pytest.mark.parametrize(
+    ("allowed_field", "forbidden", "valid"),
+    [
+        ("state", {"brightness_pct": 35}, {"state": "off"}),
+        ("brightness_pct", {"state": "off"}, {"brightness_pct": 35}),
+    ],
+)
+async def test_scoped_fire_rejects_forbidden_field_without_creating_override(
+    hass,
+    hass_admin_user,
+    adjustment_engine,
+    allowed_field,
+    forbidden,
+    valid,
+):
+    engine = adjustment_engine
+    engine.load_rules(
+        [Rule(id="living", when="true", target="light.test", set=valid, group="living")],
+        target_policies={"light.test": TargetPolicy(allowed_fields=frozenset({allowed_field}))},
+    )
+    engine.evaluate_all()
+
+    request = make_mocked_request(
+        "GET",
+        "/api/intentional/presentation?group=living",
+        app={"hass": hass},
+    )
+    request["hass_user"] = hass_admin_user
+    response = await IntentionalPresentationView().get(request)
+    assert json.loads(response.body)["capabilities"]["quick_adjust"] == {
+        "light.test": [allowed_field],
+    }
+
+    async def fire(fields):
+        await hass.services.async_call(
+            "intentional",
+            "fire",
+            {
+                "target": "light.test",
+                "ttl": 300,
+                "resume": "timed",
+                "dashboard_scope": {"group": "living"},
+                **fields,
+            },
+            blocking=True,
+            context=Context(user_id=hass_admin_user.id),
+        )
+
+    with pytest.raises(HomeAssistantError, match="does not support"):
+        await fire(forbidden)
+    assert not engine.list_active_user_intents("light.test")
+
+    await fire(valid)
+    (intent,) = engine.list_active_user_intents("light.test")
+    assert intent.set == valid
+    assert intent.ttl_ms == 300_000

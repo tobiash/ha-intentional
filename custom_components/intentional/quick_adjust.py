@@ -25,7 +25,7 @@ def scoped_presentation(hass, engine, scope, reconciliation, *, area_resolver=ar
 
 
 def adjustment_fields(engine, state):
-    """Offer brightness only when the light advertises dimming support."""
+    """Offer only fields supported by the light and allowed by its target policy."""
     if state is None or state.domain != "light" or state.state not in {"on", "off"}:
         return []
     policy = engine.target_policy(state.entity_id)
@@ -36,6 +36,8 @@ def adjustment_fields(engine, state):
     fields = ["state"]
     if brightness_supported(state.attributes.get("supported_color_modes") or []):
         fields.append("brightness_pct")
+    if policy and policy.allowed_fields is not None:
+        return [field for field in fields if field in policy.allowed_fields]
     return fields
 
 
