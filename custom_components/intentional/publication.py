@@ -37,7 +37,12 @@ class EntityPublication:
         self._engine = engine
         self._rule_store = rule_store
         self._projection: dict[str, object] | None = None
+        self._active_targets: frozenset[str] = frozenset()
         self._paused = False
+
+    def contains_active_target(self, entity_id: str) -> bool:
+        """Check target membership using the most recently published projection."""
+        return entity_id in self._active_targets
 
     def pause(self) -> None:
         """Suppress publication while platforms are being unloaded."""
@@ -51,11 +56,14 @@ class EntityPublication:
         """Notify platforms when the public entity projection changed."""
         if self._paused:
             return False
-        projection = self._build_projection()
+        active_targets = tuple(self._engine.list_active_targets())
+        projection = self._build_projection(active_targets)
         previous = self._projection
         if projection == previous:
             return False
         self._projection = projection
+        if previous is None or projection["summary"] != previous["summary"]:
+            self._active_targets = frozenset(active_targets)
         changed = frozenset(projection) if previous is None else frozenset(
             key
             for key in projection.keys() | previous.keys()
@@ -66,8 +74,7 @@ class EntityPublication:
         )
         return True
 
-    def _build_projection(self) -> dict[str, object]:
-        active_targets = tuple(self._engine.list_active_targets())
+    def _build_projection(self, active_targets: tuple[str, ...]) -> dict[str, object]:
         statuses = (
             self._engine.list_authored_rule_statuses()
             if hasattr(self._engine, "list_authored_rule_statuses")

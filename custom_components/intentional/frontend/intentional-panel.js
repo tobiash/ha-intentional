@@ -42,7 +42,6 @@ class IntentionalPanel extends HTMLElement {
     this._world = null;
     this._worldError = "";
     this._worldPromise = null;
-    this._worldRefreshNeeded = false;
     this._worldUpdatedAt = null;
     this._loadRequest = 0;
     this._loading = false;
@@ -122,49 +121,176 @@ class IntentionalPanel extends HTMLElement {
     this._beforeUnload = (event) => { if (this._dirty) { event.preventDefault(); event.returnValue = ""; } };
   }
 
-  connectedCallback() { this._detached = false; globalThis.addEventListener?.("beforeunload", this._beforeUnload); }
+  connectedCallback() {
+    this._detached = false;
+    globalThis.addEventListener?.("beforeunload", this._beforeUnload);
+    this._syncLive = () => this._syncLiveUpdates();
+    this.ownerDocument?.addEventListener("visibilitychange", this._syncLive);
+    if (globalThis.IntersectionObserver) {
+      this._intersecting = false;
+      this._visibilityObserver = new IntersectionObserver(([entry]) => {
+        this._intersecting = entry.isIntersecting;
+        this._syncLiveUpdates();
+      });
+      this._visibilityObserver.observe(this);
+    }
+    this._syncLiveUpdates();
+  }
+
   disconnectedCallback() {
+    this._detached = true;
     globalThis.removeEventListener?.("beforeunload", this._beforeUnload);
+    this.ownerDocument?.removeEventListener("visibilitychange", this._syncLive);
+    this._visibilityObserver?.disconnect();
+    this._stopLiveUpdates();
     this._closeEntityPicker();
-    clearTimeout(this._worldRefreshTimer);
     clearTimeout(this._validateTimer);
-    this._worldRefreshTimer = null;
     this._activity = null;
     this._repair = null;
-    this._detached = true;
   }
 
   set hass(hass) {
     const previous = this._hass;
     this._hass = hass;
-    this._refreshRecipeChoices();
-    if (previous?.user?.id !== hass?.user?.id || previous?.user?.is_admin !== hass?.user?.is_admin) {
+    const user = hass?.user;
+    if (user && !this._panelUser) this._panelUser = { id: user.id, isAdmin: user.is_admin };
+    const locked = Boolean(this._panelUser &&
+      (user?.id !== this._panelUser.id || user?.is_admin !== this._panelUser.isAdmin));
+    const identityChanged = locked !== Boolean(this._identityLocked);
+    if (identityChanged) {
+      this._identityLocked = locked;
       this._activity = null;
       this._repair = null;
-      if (["devices", "inspection"].includes(this._screen)) this._render();
+      this._closeEntityPicker();
+      this._renderedViewKey = null;
+      this._render();
+    } else if (user && !previous?.user && ["devices", "inspection"].includes(this._screen)) {
+      this._render();
     }
+    if (!locked && !this._detached) this._refreshRecipeChoices();
     if (!this._loaded && hass) {
       this._loaded = true;
       this._load();
-    } else if (hass && previous && hass !== previous) {
+    }
+    if (previous?.connection !== hass?.connection || !previous || identityChanged) {
+      this._syncLiveUpdates();
+    }
+  }
+
+  _stopLiveUpdates() {
+    const live = this._live;
+    this._live = null;
+    clearTimeout(this._worldRefreshTimer);
+    this._worldRefreshTimer = null;
+    if (!live) return;
+    clearTimeout(live.poll);
+    clearTimeout(live.retry);
+    live.connection?.removeEventListener?.("ready", live.ready);
+    live.connection?.removeEventListener?.("disconnected", live.disconnected);
+    if (live.unsubscribe) void Promise.resolve().then(live.unsubscribe).catch(() => {});
+  }
+
+  _syncLiveUpdates() {
+    const connection = this._hass?.connection;
+    if (!this.isConnected || this._detached || !this._hass || this._identityLocked ||
+        this._intersecting === false || this.ownerDocument?.hidden || this._workspace === "policy") {
+      this._stopLiveUpdates();
+      return;
+    }
+    if (this._live?.connection === connection && this._live) return;
+    this._stopLiveUpdates();
+    const live = this._live = { connection, subscribed: false };
+    const armPoll = () => {
+      clearTimeout(live.poll);
+      if (this._live !== live) return;
+      const delay = this._workspace === "intent" && this._worldHasTimers ? 5000
+        : live.subscribed ? 60000 : 15000;
+      live.poll = setTimeout(() => this._scheduleWorldRefresh(), delay);
+    };
+    live.armPoll = armPoll;
+    const subscribe = async () => {
+      if (this._live !== live || live.offline || live.subscribing ||
+          live.unsubscribe || !connection?.subscribeMessage) return;
+      clearTimeout(live.retry);
+      live.subscribing = true;
+      try {
+        // HA restores established subscriptions on reconnect. Each server
+        // subscription begins with an invalidation to cover missed changes.
+        const unsubscribe = await connection.subscribeMessage(() => {
+          if (this._live !== live) return;
+          live.subscribed = true;
+          this._scheduleWorldRefresh();
+        }, { type: "intentional/subscribe_panel" });
+        if (this._live === live) live.unsubscribe = unsubscribe;
+        else await unsubscribe();
+      } catch {
+        if (this._live === live && !live.offline) live.retry = setTimeout(subscribe, 15000);
+      } finally {
+        live.subscribing = false;
+      }
+    };
+    live.ready = () => {
+      live.offline = false;
+      void subscribe();
+      this._scheduleWorldRefresh();
+    };
+    live.disconnected = () => {
+      live.offline = true;
+      live.subscribed = false;
+      clearTimeout(live.retry);
+      armPoll();
+    };
+    connection?.addEventListener?.("ready", live.ready);
+    connection?.addEventListener?.("disconnected", live.disconnected);
+    void subscribe();
+    this._scheduleWorldRefresh();
+    armPoll();
+  }
+
+  _liveReadInFlight(live) {
+    return live.refreshing || (this._workspace === "intent" && this._worldPromise) ||
+      (this._workspace === "alert" && (this._alertsFetching ||
+        (this._selectedAlertId && this._detailFetching)));
+  }
+
+  _resumeLiveRefresh() {
+    const live = this._live;
+    if (live?.pending && !this._liveReadInFlight(live)) {
+      live.pending = false;
       this._scheduleWorldRefresh();
     }
   }
 
   _scheduleWorldRefresh() {
-    if (this._detached) return;
-    if (this._workspace === "policy") return;
-    if (this._worldPromise) { this._worldRefreshNeeded = true; return; }
-    // A bounded throttle, not a trailing debounce: HA can update continuously.
+    const live = this._live;
+    if (!live) return;
+    if (this._liveReadInFlight(live)) {
+      live.pending = true;
+      return;
+    }
     if (this._worldRefreshTimer !== null) return;
-    this._worldRefreshTimer = setTimeout(() => {
+    this._worldRefreshTimer = setTimeout(async () => {
       this._worldRefreshTimer = null;
-      if (this._workspace === "intent") void this._refreshWorld();
-      else if (this._workspace === "alert") {
-        void this._loadAlerts({ background: true });
-        if (this._selectedAlertId) void this._loadAlertDetail(this._selectedAlertId, { background: true });
+      if (this._live !== live) return;
+      if (this._liveReadInFlight(live)) {
+        live.pending = true;
+        return;
       }
-    }, 5000);
+      live.refreshing = true;
+      try {
+        if (this._workspace === "intent") await this._refreshWorld();
+        else await Promise.all([
+          this._loadAlerts({ background: true }),
+          this._loadAlertDetail(this._selectedAlertId, { background: true }),
+        ]);
+      } finally {
+        live.refreshing = false;
+        if (this._live === live) {
+          this._resumeLiveRefresh();
+          live.armPoll();
+        }
+      }
+    }, 250);
   }
 
   async _refreshWorld({ fresh = false } = {}) {
@@ -180,6 +306,11 @@ class IntentionalPanel extends HTMLElement {
         const world = await this._api("GET", "world");
         if (request !== this._loadRequest) return;
         this._world = world;
+        this._worldHasTimers = (world?.authored_rules || []).some(rule =>
+          rule.for_remaining_ms != null || rule.hold_after?.remaining_ms != null) ||
+          (world?.targets || []).some(target =>
+            target.manual_override?.remaining_ms != null || target.reconciliation?.retry?.remaining_ms != null ||
+            target.rules?.some(rule => rule.for_remaining_ms != null || rule.hold_after?.remaining_ms != null));
         this._worldError = "";
         this._worldUpdatedAt = Date.now();
       } catch (err) {
@@ -188,9 +319,10 @@ class IntentionalPanel extends HTMLElement {
         if (request === this._loadRequest) {
           this._worldPromise = null;
           if (!this._detached) this._render();
-          if (this._worldRefreshNeeded) {
-            this._worldRefreshNeeded = false;
-            this._scheduleWorldRefresh();
+          const live = this._live;
+          if (live && !live.refreshing) {
+            this._resumeLiveRefresh();
+            live.armPoll();
           }
         }
       }
@@ -204,6 +336,7 @@ class IntentionalPanel extends HTMLElement {
   }
 
   async _api(method, path, data) {
+    if (this._identityLocked) throw new Error("Reopen Intentional after changing accounts.");
     if (this._hass?.callApi) {
       try {
         return await this._hass.callApi(method, `${API_BASE}/${path}`, data);
@@ -298,6 +431,7 @@ class IntentionalPanel extends HTMLElement {
       this._alertsError = err.message || String(err);
     } finally {
       this._alertsFetching = false;
+      this._resumeLiveRefresh();
       if (!background) this._alertsBusy = false;
       if (this._workspace === "alert" && !this._detached) this._render();
     }
@@ -320,6 +454,7 @@ class IntentionalPanel extends HTMLElement {
     } finally {
       if (request === this._detailRequest) {
         this._detailFetching = false;
+        this._resumeLiveRefresh();
         if (!background) this._alertsBusy = false;
         if (!this._detached) this._render();
       }
@@ -2630,6 +2765,11 @@ class IntentionalPanel extends HTMLElement {
 
   _render({ replaceEditor = false } = {}) {
     if (!this.shadowRoot) return;
+    if (this._identityLocked) {
+      const title = this._screen === "devices" ? "Devices" : "Intentional";
+      this.shadowRoot.innerHTML = `<h1>${title}</h1><p role="status">Reopen Intentional after changing accounts.</p>`;
+      return;
+    }
     if (!this._activityAllowed()) this._activity = null;
     const viewKey = [Boolean(this._activity), this._workspace, this._screen, this._editorMode, this._selectedRuleId, this._selectedAlertId].join("|");
     const sameView = viewKey === this._renderedViewKey;
@@ -2909,8 +3049,8 @@ class IntentionalPanel extends HTMLElement {
     }
     if (action === "switch-workspace") {
       this._workspace = button.dataset.workspace;
-      clearTimeout(this._worldRefreshTimer);
-      this._worldRefreshTimer = null;
+      this._stopLiveUpdates();
+      this._syncLiveUpdates();
       if (this._workspace === "alert") void this._loadAlerts();
       if (this._workspace === "intent") void this._refreshWorld();
       this._render();
