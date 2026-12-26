@@ -78,7 +78,7 @@ from .const import (
     STORAGE_KEY,
     STORAGE_VERSION,
 )
-from .decision_log import STORAGE_TIMEOUT_SECONDS, DecisionLog, decision_log_key
+from .decision_log import STORAGE_TIMEOUT_SECONDS, DecisionLog, DecisionStore, decision_log_key
 from .diagnostics import (
     DiagnosticRateLimiter,
     record_diagnostic,
@@ -404,7 +404,7 @@ async def _async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     domain_data = hass.data[DOMAIN]
 
     decision_key = decision_log_key(entry.entry_id)
-    decision_store = Store(hass, 1, decision_key, private=True, atomic_writes=True)
+    decision_store = DecisionStore(hass, entry.entry_id)
     persistent = hass.data.get(_DECISION_LOG_PERSIST, False)
     decision_log = DecisionLog(decision_store if persistent else None)
     if persistent:
@@ -903,7 +903,7 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     return True
 
 
-async def _async_remove_decision_history(store: Store) -> None:
+async def _async_remove_decision_history(store: DecisionStore) -> None:
     try:
         async with asyncio.timeout(STORAGE_TIMEOUT_SECONDS):
             await store.async_remove()
@@ -913,7 +913,7 @@ async def _async_remove_decision_history(store: Store) -> None:
 
 async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
     """Remove persisted decision history when its config entry is removed."""
-    await _async_remove_decision_history(Store(hass, 1, decision_log_key(entry.entry_id)))
+    await _async_remove_decision_history(DecisionStore(hass, entry.entry_id))
 
 
 @callback

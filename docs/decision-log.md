@@ -15,8 +15,9 @@ up to a 30-second batching window and flushes pending updates on normal
 shutdown or unload. An unclean shutdown can lose unflushed records. Disabling
 persistence and restarting, or removing the config entry, removes the stored
 snapshot when storage I/O succeeds. An unreadable history falls back to
-memory. Failed or timed-out removal reports a warning and can leave the file
-on disk. In-memory history starts fresh when persistence is disabled. Entity
+memory. Removal waits behind any in-flight write and can finish after the
+configuration change returns. Failed removal reports a warning and can leave
+the file on disk. In-memory history starts fresh when persistence is disabled. Entity
 and rule identifiers can reveal household activity. Keep them free of secrets.
 
 ## Admin API

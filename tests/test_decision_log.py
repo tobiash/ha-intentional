@@ -134,3 +134,71 @@ async def test_withdrawal_denial_and_retry_retain_last_applied_rule():
     assert {row["rule_id"] for row in rows} == {"desk-on"}
     assert rows[-1]["policy_code"] == "target_unavailable"
     assert adapter.calls[-1][:2] == ("light", "turn_off")
+
+
+@pytest.mark.parametrize("replace_snapshot", [False, True])
+async def test_opt_out_orders_removal_and_replacement_after_executor_write(
+    tmp_path, monkeypatch, caplog, replace_snapshot,
+):
+    import asyncio
+    from pathlib import Path
+    from threading import Event
+
+    from homeassistant.core import HomeAssistant
+
+    from custom_components import intentional
+
+    hass = HomeAssistant(str(tmp_path))
+    writer = decision_log.DecisionStore(hass, "entry")
+    await writer.async_save([{"kind": "old_snapshot"}])
+    history = decision_log.DecisionLog(writer)
+    history.record("light.desk", "manual_override", "manual")
+    write_started = asyncio.Event()
+    release_write = Event()
+    loop = asyncio.get_running_loop()
+    original_write = writer._write_prepared_data
+
+    def blocked_write(mode, payload):
+        loop.call_soon_threadsafe(write_started.set)
+        if not release_write.wait(timeout=5):
+            raise TimeoutError("test did not release executor write")
+        original_write(mode, payload)
+
+    monkeypatch.setattr(writer, "_write_prepared_data", blocked_write)
+    monkeypatch.setattr(decision_log, "STORAGE_TIMEOUT_SECONDS", 0.1)
+    monkeypatch.setattr(intentional, "STORAGE_TIMEOUT_SECONDS", 0.1)
+    pending = []
+    try:
+        flush = asyncio.create_task(history.async_flush())
+        pending.append(flush)
+        async with asyncio.timeout(2):
+            await write_started.wait()
+            await flush
+
+        # A fresh instance must not delete ahead of the blocked old writer.
+        remover = decision_log.DecisionStore(hass, "entry")
+        async with asyncio.timeout(2):
+            await intentional._async_remove_decision_history(remover)
+        assert "Could not remove Intentional decision history" in caplog.text
+
+        replacement = decision_log.DecisionStore(hass, "entry")
+        new_rows = [{"kind": "replacement_snapshot"}]
+        if replace_snapshot:
+            next_operation = asyncio.create_task(replacement.async_save(new_rows))
+        else:
+            next_operation = asyncio.create_task(replacement.async_load())
+        pending.append(next_operation)
+        await asyncio.sleep(0)
+        assert not next_operation.done()
+
+        release_write.set()
+        async with asyncio.timeout(2):
+            result = await next_operation
+            if replace_snapshot:
+                assert await replacement.async_load() == new_rows
+            else:
+                assert result is None
+                assert not Path(replacement.path).exists()
+    finally:
+        release_write.set()
+        await asyncio.gather(*pending, return_exceptions=True)

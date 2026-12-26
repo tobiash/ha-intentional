@@ -1783,6 +1783,7 @@ async def test_decision_storage_io_failure_bounds_unload_and_disables_opt_out_ac
     key = decision_log.decision_log_key(config_entry.entry_id)
     save_started = asyncio.Event()
     remove_started = asyncio.Event()
+    release_remove = asyncio.Event()
     real_save = Store.async_save
     real_remove = Store.async_remove
     real_load = Store.async_load
@@ -1797,7 +1798,7 @@ async def test_decision_storage_io_failure_bounds_unload_and_disables_opt_out_ac
         if store.key == key:
             remove_started.set()
             if stalled_remove:
-                await asyncio.Event().wait()
+                await release_remove.wait()
             raise PermissionError("test disk failure")
         await real_remove(store)
 
@@ -1821,9 +1822,13 @@ async def test_decision_storage_io_failure_bounds_unload_and_disables_opt_out_ac
         storage_patch.setattr(Store, "async_load", fail_if_loaded)
         storage_patch.setattr(intentional, "STORAGE_TIMEOUT_SECONDS", 0.02)
         await intentional.async_setup(hass, {})
-        async with asyncio.timeout(1):
-            await _setup_and_wait(hass, config_entry)
+        try:
+            async with asyncio.timeout(1):
+                await _setup_and_wait(hass, config_entry)
+        finally:
+            release_remove.set()
     assert remove_started.is_set()
+    await decision_log.DecisionStore(hass, config_entry.entry_id).async_load()
     history = hass.data[DOMAIN][key]
     assert not history.persistent
     assert all(row["kind"] != "manual_override" for row in history.query())

@@ -6,11 +6,12 @@ import asyncio
 import logging
 import time
 from collections import deque
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from itertools import islice
 from typing import TYPE_CHECKING
 
 from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers.storage import Store
 
 if TYPE_CHECKING:
     from ._engine.compositor import ResolvedIntent
@@ -21,6 +22,7 @@ CAPACITY = 1024
 MAX_QUERY_LIMIT = 500
 SAVE_DELAY_SECONDS = 30
 STORAGE_TIMEOUT_SECONDS = 2
+_STORE_WRITES_KEY = "intentional_decision_store_writes"
 _EVENT_KINDS = frozenset({
     "service_applied", "service_failed", "service_denied_target_policy",
     "service_target_policy_recovered", "withdraw_cancelled_user_change",
@@ -37,6 +39,51 @@ _TRANSITION_KINDS = frozenset({
 
 def decision_log_key(entry_id: str) -> str:
     return f"intentional_decision_log_{entry_id}"
+
+
+class DecisionStore(Store):
+    """Serialize physical writes and removal across instances of the same store."""
+
+    def __init__(self, hass, entry_id: str) -> None:
+        super().__init__(hass, 1, decision_log_key(entry_id), private=True, atomic_writes=True)
+        self._pending_writes: dict[str, asyncio.Task[None]] = hass.data.setdefault(
+            _STORE_WRITES_KEY, {}
+        )
+
+    async def _async_ordered_write(self, operation: Callable[[], Awaitable[None]]) -> None:
+        previous = self._pending_writes.get(self.key)
+
+        async def run() -> None:
+            if previous is not None:
+                await asyncio.wait((previous,))
+            await operation()
+
+        task = asyncio.create_task(run(), name=f"{self.key}_storage")
+        self._pending_writes[self.key] = task
+
+        def finished(done: asyncio.Task[None]) -> None:
+            if self._pending_writes.get(self.key) is done:
+                del self._pending_writes[self.key]
+            if not done.cancelled():
+                done.exception()
+
+        task.add_done_callback(finished)
+        # A caller deadline cannot stop an executor write. Keep this operation
+        # in the queue until its worker returns, even if the caller leaves.
+        await asyncio.shield(task)
+
+    async def async_load(self):
+        previous = self._pending_writes.get(self.key)
+        if previous is not None:
+            await asyncio.wait((previous,))
+        return await super().async_load()
+
+    async def _async_write_data(self, data: dict) -> None:
+        write = super()._async_write_data
+        await self._async_ordered_write(lambda: write(data))
+
+    async def async_remove(self) -> None:
+        await self._async_ordered_write(super().async_remove)
 
 
 def _cause(rule_id: str) -> tuple[str, str | None]:
