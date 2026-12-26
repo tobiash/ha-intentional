@@ -66,6 +66,21 @@ def test_minimization_missing_baseline_and_attribute_removal():
     assert "private" not in json.dumps(result)
 
 
+def test_offline_capture_still_validates_baseline_values():
+    history = [
+        [
+            {
+                "entity_id": ENTITY,
+                "state": "on",
+                "last_updated": START.isoformat(),
+                "attributes": {"value": {"nested": True}},
+            }
+        ]
+    ]
+    with pytest.raises(replay.CaptureError, match="bounded JSON scalars"):
+        replay.capture(history, {ENTITY: {"value"}}, START, END, ZONE)
+
+
 def test_dst_fall_back_preserves_elapsed_time():
     start = replay.instant("2026-10-25T02:55:00+02:00")
     end = replay.instant("2026-10-25T02:05:00+01:00")
@@ -149,7 +164,7 @@ def test_fetch_recorder_boundaries_and_partial_coverage(monkeypatch, seed, has_p
     response.status = 200
     recorded = {
         light: [
-            (START - tick, "on", 10),
+            (START - tick, "on", {"nested": True}),
             (START + tick, "on", 96),
             (END, "off", 0),
             (END + tick, "on", 255),

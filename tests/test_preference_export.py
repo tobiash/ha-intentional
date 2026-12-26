@@ -197,6 +197,16 @@ def test_failed_export_leaves_no_files(run_export, tmp_path, capsys, failure):
     assert not list(tmp_path.iterdir())
 
 
+def test_export_still_validates_raw_main_baseline(run_export, tmp_path, capsys):
+    run, calls = run_export
+    rows = [snapshot(START - timedelta(microseconds=1), {"nested": True}), snapshot(START, 1)]
+    with pytest.raises(SystemExit, match="1"):
+        run([rows], envelope([]))
+    assert "Malformed Recorder brightness" in capsys.readouterr().err
+    assert len(calls) == 1
+    assert not list(tmp_path.iterdir())
+
+
 @pytest.mark.parametrize("edge", ["start", "end"])
 def test_boundary_dimming_cannot_complete_third_day(run_export, capsys, edge):
     run, _ = run_export

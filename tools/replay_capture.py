@@ -107,7 +107,7 @@ def safe_scalar(value):
     return isinstance(value, str) and len(value) <= 255 and value.isprintable()
 
 
-def collect(history, allowlist, end):
+def collect(history, allowlist, end, *, after=None):
     if not isinstance(history, list):
         raise CaptureError("Expected a list of history series.")
     samples = defaultdict(dict)
@@ -121,7 +121,7 @@ def collect(history, allowlist, end):
             if entity not in allowlist:
                 continue
             at = instant(row.get("last_updated", row.get("last_changed")))
-            if at > end:
+            if at > end or (after is not None and at <= after):
                 continue
             state = row.get("state")
             if not isinstance(state, str) or not state or not safe_scalar(state):
@@ -145,7 +145,7 @@ def fetch_history(start, end, allowlist, *, environment=os.environ, validate=Non
     history = _get_history(start, end, allowlist, environment)
     if validate is not None:
         validate(history)
-    changes = collect(history, allowlist, end)
+    changes = collect(history, allowlist, end, after=start)
     del history
 
     # Recorder selects its baseline strictly before the request start and
@@ -160,7 +160,7 @@ def fetch_history(start, end, allowlist, *, environment=os.environ, validate=Non
 
     result = []
     for entity in sorted(allowlist):
-        samples = {at: sample for at, sample in changes[entity].items() if at > start}
+        samples = changes[entity]
         if baseline := baselines[entity]:
             samples[start] = baseline[max(baseline)]
         if samples:
