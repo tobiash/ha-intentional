@@ -2,7 +2,6 @@
 
 import argparse
 import json
-import re
 import sys
 from bisect import bisect_right
 from collections import Counter, defaultdict
@@ -10,8 +9,11 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-LIGHT = re.compile(r"light\.[a-z0-9_]{1,249}")
-CONTEXT = re.compile(r"(input_boolean\.[a-z0-9_]{1,241})=(on|off)")
+if __package__:
+    from .entity_ids import valid_entity_id
+else:
+    from entity_ids import valid_entity_id
+
 EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 SECOND = 1000
 MINUTE = 60 * SECOND
@@ -296,12 +298,16 @@ def main():
     )
     args = parser.parse_args()
     targets = set(args.target)
-    context = CONTEXT.fullmatch(args.context) if args.context is not None else None
-    if not all(LIGHT.fullmatch(target) for target in targets):
+    context = None
+    if not all(valid_entity_id(target, domains=("light",), ascii_only=True) for target in targets):
         parser.error("--target must be a light entity ID")
-    if args.context is not None and context is None:
-        parser.error("--context must be input_boolean.ENTITY=on or =off")
-    context = context.groups() if context else None
+    if args.context is not None:
+        entity, _, state = args.context.partition("=")
+        if state not in ("on", "off") or not valid_entity_id(
+            entity, domains=("input_boolean",), ascii_only=True
+        ):
+            parser.error("--context must be input_boolean.ENTITY=on or =off")
+        context = entity, state
     entities = targets | ({context[0]} if context else set())
     try:
         zone = ZoneInfo(args.timezone)

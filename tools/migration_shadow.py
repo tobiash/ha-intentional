@@ -16,16 +16,28 @@ from intentional.engine import Engine
 from intentional.rule_model import RuleLoadError
 from intentional.simulation import simulate_timeline
 from intentional.yaml_loader import load_rules_from_string
-from tools.replay_diff import (
-    MAX_CAPTURE_BYTES,
-    ReplayInputError,
-    check_yaml,
-    parse_request,
-    read_text,
-    reject_json_constant,
-)
 
-ENTITY = re.compile(r"(?![a-z0-9_]*__)[a-z0-9]+(?:_[a-z0-9]+)*\.[a-z0-9][a-z0-9_]*(?<!_)")
+if __package__:
+    from .entity_ids import valid_entity_id
+    from .replay_diff import (
+        MAX_CAPTURE_BYTES,
+        ReplayInputError,
+        check_yaml,
+        parse_request,
+        read_text,
+        reject_json_constant,
+    )
+else:
+    from entity_ids import valid_entity_id
+    from replay_diff import (
+        MAX_CAPTURE_BYTES,
+        ReplayInputError,
+        check_yaml,
+        parse_request,
+        read_text,
+        reject_json_constant,
+    )
+
 LIMITATIONS = [
     "Recorder evidence cannot identify the automation responsible for a change.",
     "Only sampled steps are evaluated. Recorder gaps and ordering within a millisecond are unknown.",
@@ -36,7 +48,7 @@ LIMITATIONS = [
 
 
 def entity_id(value):
-    return isinstance(value, str) and len(value) <= 255 and ENTITY.fullmatch(value) is not None
+    return valid_entity_id(value, ascii_only=True)
 
 
 def finite_number(value):
