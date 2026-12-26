@@ -50,15 +50,22 @@ into diagnostics or replay metadata.
 
 To make a recorder request, replace `--history FILE` with `--fetch` and set
 `HASS_URL` to the server origin and `HASS_TOKEN` to its bearer token through
-your environment. Enter the origin without spaces or control characters. Prefer HTTPS for bearer token transport. The tool makes one
-GET, uses no proxies, follows no redirects and writes nothing to Home Assistant. When attributes are
-selected, the request disables significant-change filtering to include recorded
-attribute-only changes. The request extends the recorder's exclusive end by
-one microsecond, then capture discards rows after the requested inclusive end.
+your environment. Enter the origin without spaces or control characters.
+Prefer HTTPS for bearer token transport. A successful fetch makes two Recorder
+GETs for the selected entities, with no proxies or redirects. The first gets
+changes through the inclusive end using an exclusive bound one microsecond
+later. The second probes the start snapshot at start plus one microsecond,
+with a one-microsecond window. Recorder uses a strict before-start baseline
+and strict after-start changes, so the probe can recover a change exactly at
+start. The first response supplies changes at start plus one microsecond and
+later. Neither request starts before the selected period. When attributes are
+selected, both requests disable significant-change filtering to include
+recorded attribute-only changes.
 Keep captured output local.
 
-Select 1–100 entities and a window from 1 ms through 7 days. Input is capped at
-8 MiB. The simulator also limits the result to 500 steps, 200 observed fields
+Select 1–100 entities and a window from 1 ms through 7 days. The local input file and each
+GET response are capped at 8 MiB (up to 16 MiB of Recorder response bodies
+per successful fetch). The simulator also limits the result to 500 steps, 200 observed fields
 and 100 actual states per step, and 5,000 updates in total. Narrow the range or
 allowlist if a limit is exceeded.
 

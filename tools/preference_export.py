@@ -162,30 +162,16 @@ def validate_history(history, target):
 
 
 def recorder_history(start, end, target, allowlist, environment):
-    history = replay_capture.fetch_history(start, end, allowlist, environment=environment)
-    validate_history(history, target)
-
-    # Recorder selects its baseline strictly before the request start and
-    # changes strictly after it. Probe one microsecond later to obtain the
-    # missing state at start, keeping the main response's later changes.
-    probe_at = start + timedelta(microseconds=1)
-    probe = replay_capture.fetch_history(probe_at, probe_at, allowlist, environment=environment)
-    validate_history(probe, target)
-    baseline = replay_capture.collect(probe, allowlist, probe_at)[target]
-    if not baseline:
+    history = replay_capture.fetch_history(
+        start,
+        end,
+        allowlist,
+        environment=environment,
+        validate=lambda response: validate_history(response, target),
+    )
+    if not history or replay_capture.instant(history[0][0]["last_updated"]) != start:
         raise CaptureError("Recorder has no start snapshot. Coverage may be incomplete.")
-    rows = [
-        row
-        for series in history
-        for row in series
-        if replay_capture.instant(row.get("last_updated", row.get("last_changed"))) > start
-    ]
-    return [
-        [
-            {"entity_id": target, "last_updated": start.isoformat(), **baseline[max(baseline)]},
-            *rows,
-        ]
-    ]
+    return history
 
 
 def write_exports(timeline, events):

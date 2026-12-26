@@ -66,6 +66,21 @@ def test_minimization_missing_baseline_and_attribute_removal():
     assert "private" not in json.dumps(result)
 
 
+def test_offline_capture_still_validates_baseline_values():
+    history = [
+        [
+            {
+                "entity_id": ENTITY,
+                "state": "on",
+                "last_updated": START.isoformat(),
+                "attributes": {"value": {"nested": True}},
+            }
+        ]
+    ]
+    with pytest.raises(replay.CaptureError, match="bounded JSON scalars"):
+        replay.capture(history, {ENTITY: {"value"}}, START, END, ZONE)
+
+
 def test_dst_fall_back_preserves_elapsed_time():
     start = replay.instant("2026-10-25T02:55:00+02:00")
     end = replay.instant("2026-10-25T02:05:00+01:00")
@@ -77,7 +92,7 @@ def test_dst_fall_back_preserves_elapsed_time():
 
 
 @pytest.mark.parametrize("status", [200, 302])
-def test_fetch_uses_one_get_and_never_follows_redirects(monkeypatch, status):
+def test_fetch_gets_and_never_follows_redirects(monkeypatch, status):
     factory = MagicMock()
     connection = factory.return_value
     response = connection.getresponse.return_value.__enter__.return_value
@@ -87,14 +102,16 @@ def test_fetch_uses_one_get_and_never_follows_redirects(monkeypatch, status):
     environment = {"HASS_URL": "https://ha.example:8123/", "HASS_TOKEN": "fixture-token"}
     if status == 200:
         assert replay.fetch_history(START, END, {ENTITY: set()}, environment=environment) == []
-        response.read.assert_called_once_with(replay.MAX_BYTES + 1)
+        assert response.read.call_count == 2
+        response.read.assert_called_with(replay.MAX_BYTES + 1)
     else:
         with pytest.raises(replay.CaptureError, match="HTTP 302"):
             replay.fetch_history(START, END, {ENTITY: set()}, environment=environment)
         response.read.assert_not_called()
-    factory.assert_called_once_with("ha.example", 8123, timeout=15)
-    connection.request.assert_called_once()
-    method, path = connection.request.call_args.args
+    count = 2 if status == 200 else 1
+    assert factory.call_count == connection.request.call_count == count
+    factory.assert_called_with("ha.example", 8123, timeout=15)
+    method, path = connection.request.call_args_list[0].args
     assert method == "GET"
     assert path.startswith("/api/history/period/2026-01-15T18%3A00%3A00%2B00%3A00?")
     assert f"filter_entity_id={ENTITY}" in path
@@ -102,7 +119,7 @@ def test_fetch_uses_one_get_and_never_follows_redirects(monkeypatch, status):
     assert connection.request.call_args.kwargs["headers"] == {
         "Authorization": "Bearer fixture-token"
     }
-    connection.close.assert_called_once()
+    assert connection.close.call_count == count
 
 
 def test_input_limits_hide_source_values(monkeypatch):
@@ -131,44 +148,62 @@ def test_timeline_limit_is_enforced():
         replay.capture(history, {ENTITY: set()}, START, END, ZONE)
 
 
-def test_fetch_preserves_attribute_only_changes_and_inclusive_end(monkeypatch):
+@pytest.mark.parametrize(
+    "seed, has_prior", [("on", True), ("on", False), ("unavailable", True), (None, False)]
+)
+def test_fetch_recorder_boundaries_and_partial_coverage(monkeypatch, seed, has_prior):
     from datetime import timedelta
-    from urllib.parse import parse_qs, urlsplit
+    from urllib.parse import parse_qs, unquote, urlsplit
 
-    entity = "light.hall"
-    allowlist = {entity: {"brightness"}}
+    tick = timedelta(microseconds=1)
+    light = "light.hall"
+    allowlist = {light: {"brightness"}, ENTITY: set()}
     connection = MagicMock()
     monkeypatch.setattr(replay.http.client, "HTTPSConnection", MagicMock(return_value=connection))
     response = connection.getresponse.return_value.__enter__.return_value
     response.status = 200
+    recorded = {
+        light: [
+            (START - tick, "on", {"nested": True}),
+            (START + tick, "on", 96),
+            (END, "off", 0),
+            (END + tick, "on", 255),
+        ],
+        ENTITY: [(START + tick, "off", 0)],
+    }
+    if not has_prior:
+        recorded[light].pop(0)
+    if seed is not None:
+        recorded[light].insert(int(has_prior), (START, seed, 32))
 
     def recorder_payload(_limit):
-        path = connection.request.call_args.args[1]
-        query = parse_qs(urlsplit(path).query)
-        assert "no_attributes" not in query
+        path = urlsplit(connection.request.call_args.args[1])
+        query_start = replay.instant(unquote(path.path.rsplit("/", 1)[1]))
+        query = parse_qs(path.query)
         exclusive_end = replay.instant(query["end_time"][0])
-        assert exclusive_end == END + timedelta(microseconds=1)
-        rows = [
-            (START, "on", 32),
-            (START + timedelta(minutes=1), "on", 96),
-            (END, "off", 0),
-        ]
-        if query.get("significant_changes_only") != ["0"]:
-            rows.pop(1)
-        return json.dumps(
-            [
+        assert query["filter_entity_id"] == [f"{ENTITY},{light}"]
+        assert query["significant_changes_only"] == ["0"]
+        assert "no_attributes" not in query
+        if connection.request.call_count == 1:
+            assert (query_start, exclusive_end) == (START, END + tick)
+        else:
+            assert (query_start, exclusive_end) == (START + tick, START + 2 * tick)
+        series = []
+        for entity, rows in recorded.items():
+            prior = [(query_start, state, level) for at, state, level in rows if at < query_start]
+            selected = prior[-1:] + [row for row in rows if query_start < row[0] < exclusive_end]
+            series.append(
                 [
                     {
                         "entity_id": entity,
                         "state": state,
                         "last_updated": at.isoformat(),
-                        "attributes": {"brightness": brightness},
+                        "attributes": {"brightness": level},
                     }
-                    for at, state, brightness in rows
-                    if at < exclusive_end
+                    for at, state, level in selected
                 ]
-            ]
-        ).encode()
+            )
+        return json.dumps(series).encode()
 
     response.read.side_effect = recorder_payload
     history = replay.fetch_history(
@@ -177,17 +212,44 @@ def test_fetch_preserves_attribute_only_changes_and_inclusive_end(monkeypatch):
         allowlist,
         environment={"HASS_URL": "https://ha.example", "HASS_TOKEN": "fixture-token"},
     )
-    history[0].append(
-        {
-            "entity_id": entity,
-            "state": "on",
-            "last_updated": (END + timedelta(microseconds=1)).isoformat(),
-            "attributes": {"brightness": 255},
-        }
-    )
-    result, _ = replay.capture(history, allowlist, START, END, ZONE)
-    assert [step["states"][f"{entity}.brightness"] for step in result["timeline"]] == [32, 96, 0]
-    assert sum(step["advance_ms"] for step in result["timeline"]) == 300_000
+    with pytest.raises(replay.CaptureError, match="lack a start snapshot"):
+        replay.capture(history, allowlist, START, END, ZONE)
+    result, missing = replay.capture(history, allowlist, START, END, ZONE, allow_missing=True)
+    first, after_start, last = result["timeline"]
+    assert missing == (2 if seed is None else 1)
+    assert ENTITY not in first["actual"]
+    if seed is None:
+        assert first["actual"] == {}
+    else:
+        assert first["actual"][light]["state"] == seed
+        if seed == "unavailable":
+            assert first["states"] == {f"{light}.availability": seed}
+        else:
+            assert first["states"][f"{light}.brightness"] == 32
+    assert after_start["advance_ms"] == 0
+    assert after_start["states"][f"{light}.brightness"] == 96
+    assert after_start["actual"][ENTITY]["state"] == "off"
+    assert last["states"][f"{light}.brightness"] == 0
+    assert last["advance_ms"] == 300_000
+
+
+@pytest.mark.parametrize("payloads", [[b" " * 9], [b"[]", b" " * 9]])
+def test_fetch_bounds_each_response(monkeypatch, payloads):
+    monkeypatch.setattr(replay, "MAX_BYTES", 8)
+    factory = MagicMock()
+    connection = factory.return_value
+    response = connection.getresponse.return_value.__enter__.return_value
+    response.status = 200
+    response.read.side_effect = payloads
+    monkeypatch.setattr(replay.http.client, "HTTPSConnection", factory)
+    with pytest.raises(replay.CaptureError, match="input limit"):
+        replay.fetch_history(
+            START,
+            END,
+            {ENTITY: set()},
+            environment={"HASS_URL": "https://ha.example", "HASS_TOKEN": "fixture-token"},
+        )
+    assert connection.close.call_count == len(payloads)
 
 
 @pytest.mark.parametrize("availability", ["unknown", "unavailable"])

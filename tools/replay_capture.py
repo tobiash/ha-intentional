@@ -50,7 +50,7 @@ def read_history(stream):
         raise CaptureError("History must be valid JSON.") from None
 
 
-def fetch_history(start, end, allowlist, *, environment=os.environ):
+def _get_history(start, end, allowlist, environment):
     # Recorder uses an exclusive end; keep capture inclusive at microsecond precision.
     recorder_end = end + timedelta(microseconds=1)
     try:
@@ -107,7 +107,7 @@ def safe_scalar(value):
     return isinstance(value, str) and len(value) <= 255 and value.isprintable()
 
 
-def collect(history, allowlist, end):
+def collect(history, allowlist, end, *, after=None):
     if not isinstance(history, list):
         raise CaptureError("Expected a list of history series.")
     samples = defaultdict(dict)
@@ -121,7 +121,7 @@ def collect(history, allowlist, end):
             if entity not in allowlist:
                 continue
             at = instant(row.get("last_updated", row.get("last_changed")))
-            if at > end:
+            if at > end or (after is not None and at <= after):
                 continue
             state = row.get("state")
             if not isinstance(state, str) or not state or not safe_scalar(state):
@@ -139,6 +139,38 @@ def collect(history, allowlist, end):
                 raise CaptureError("Conflicting history rows share an entity and timestamp.")
             samples[entity][at] = sample
     return samples
+
+
+def fetch_history(start, end, allowlist, *, environment=os.environ, validate=None):
+    history = _get_history(start, end, allowlist, environment)
+    if validate is not None:
+        validate(history)
+    changes = collect(history, allowlist, end, after=start)
+    del history
+
+    # Recorder selects its baseline strictly before the request start and
+    # changes strictly after it. Its baseline may be stamped at the query
+    # start. Probe one microsecond later and take later changes from the
+    # main response, where a real change at start + 1 µs is still visible.
+    probe_at = start + timedelta(microseconds=1)
+    probe = _get_history(probe_at, probe_at, allowlist, environment)
+    if validate is not None:
+        validate(probe)
+    baselines = collect(probe, allowlist, probe_at)
+
+    result = []
+    for entity in sorted(allowlist):
+        samples = changes[entity]
+        if baseline := baselines[entity]:
+            samples[start] = baseline[max(baseline)]
+        if samples:
+            result.append(
+                [
+                    {"entity_id": entity, "last_updated": at.isoformat(), **sample}
+                    for at, sample in sorted(samples.items())
+                ]
+            )
+    return result
 
 
 def observed_fields(entity, snapshot, attributes):
@@ -201,7 +233,7 @@ def parser():
     cli = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     source = cli.add_mutually_exclusive_group(required=True)
     source.add_argument("--history", type=Path, help="Local full-history JSON")
-    source.add_argument("--fetch", action="store_true", help="Opt in to one Home Assistant GET")
+    source.add_argument("--fetch", action="store_true", help="Opt in to two Home Assistant GETs")
     cli.add_argument("--entity", action="append", required=True, help="Allowed entity, repeatable")
     cli.add_argument("--attribute", action="append", default=[], metavar="ENTITY:NAME")
     cli.add_argument("--start", required=True, help="Inclusive ISO timestamp with offset")
