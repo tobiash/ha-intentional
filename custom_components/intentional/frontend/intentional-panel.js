@@ -806,7 +806,24 @@ class IntentionalPanel extends HTMLElement {
     this._render();
   }
 
+  _showGuidedDocument() {
+    if (this._editorMode !== "partial" || this._busy) return;
+    this._screen = "edit";
+    if (this._validateLocally().length) {
+      void this._validate({ quiet: true });
+      return;
+    }
+    this._contents = this._guidedCandidate();
+    this._editorMode = "document";
+    this._selectedRuleId = "";
+    this._render();
+  }
+
   _showYamlRule() {
+    if (this._editorMode === "partial") {
+      this._showGuidedDocument();
+      return;
+    }
     if (this._editorMode === "visual" && this._selectedRuleForm && this._formEdited) {
       this._selectedRuleContents = stringifyRule(this._selectedRuleForm);
     }
@@ -2300,12 +2317,7 @@ class IntentionalPanel extends HTMLElement {
     if (action === "new-rule") this._newRule();
     if (action === "show-document") this._showDocument();
     if (action === "show-guided-fields") this._showGuidedFields();
-    if (action === "guided-document" && this._editorMode === "partial" && !this._busy && !this._validateLocally().length) {
-      this._contents = this._guidedCandidate();
-      this._editorMode = "document";
-      this._selectedRuleId = "";
-      this._render();
-    }
+    if (action === "guided-document") this._showGuidedDocument();
     if (action === "show-yaml-rule") this._showYamlRule();
     if (action === "show-visual-rule") this._showVisualRule();
     if (action === "leave-edit" && (!this._dirty || confirm("Leave the editor? Your unsaved draft will be preserved."))) {
