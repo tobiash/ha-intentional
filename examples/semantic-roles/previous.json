@@ -1,0 +1,11 @@
+{
+  "version": 1,
+  "lights": [
+    {"entity_id": "light.old_desk", "identity": "demo-1", "area": "office",
+     "labels": ["task"], "brightness": true, "kelvin": [2700, 5000]},
+    {"entity_id": "light.monitor", "identity": "demo-2", "area": "office",
+     "labels": ["task"], "brightness": true}
+  ],
+  "occupancy": ["binary_sensor.office_occupied"],
+  "daylight_lux": ["sensor.office_illuminance"]
+}

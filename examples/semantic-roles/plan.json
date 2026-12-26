@@ -1,0 +1,19 @@
+{
+  "roles": {
+    "task_lighting": {
+      "area": "office",
+      "labels": ["task"],
+      "count": 1,
+      "exclude_identities": ["demo-2"]
+    }
+  },
+  "situation": {
+    "id": "office_task_lighting",
+    "role": "task_lighting",
+    "occupancy": "binary_sensor.office_occupied",
+    "daylight_lux": "sensor.office_illuminance",
+    "below_lux": 150,
+    "brightness_pct": 65,
+    "color_temp_k": 3500
+  }
+}
