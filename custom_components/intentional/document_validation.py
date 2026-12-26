@@ -339,7 +339,14 @@ def _is_number(value: Any) -> bool:
 
 
 def _is_unconditional(rule: Any) -> bool:
-    return str(getattr(rule, "when", "")).strip().lower() in {"true", "'true'", '"true"'}
+    return (
+        str(getattr(rule, "when", "")).strip().lower() in {"true", "'true'", '"true"'}
+        and getattr(rule, "enabled", True)
+        and not any(
+            getattr(rule, field, None)
+            for field in ("observe_selectors", "observation_groups", "hysteresis", "for_ms", "for_entity", "edge_created")
+        )
+    )
 
 
 def _pair_certainty(left: Any, right: Any) -> tuple[str, str]:

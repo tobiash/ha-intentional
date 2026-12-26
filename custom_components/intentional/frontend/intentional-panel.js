@@ -1292,7 +1292,10 @@ class IntentionalPanel extends HTMLElement {
 
   _renderInspection() {
     const result = this._inspection;
-    const rows = result ? inspectionRows(result, this._world, this._hass?.states) : [];
+    const worldGeneration = this._world?.rule_generation;
+    const generationMatches = Boolean(worldGeneration && worldGeneration === this._document?.generation);
+    const liveWorld = generationMatches && !this._worldError ? this._world : null;
+    const rows = result ? inspectionRows(result, liveWorld, this._hass?.states) : [];
     const query = this._inspectionSearch.trim().toLowerCase();
     const matches = rows.filter(row => (
       (this._inspectionFilter === "all" || row.type === this._inspectionFilter)
@@ -1312,7 +1315,9 @@ class IntentionalPanel extends HTMLElement {
         <select id="inspection-filter">${options.map(([value, name]) =>
           `<option value="${value}" ${this._inspectionFilter === value ? "selected" : ""}>${name}</option>`).join("")}</select>
       </div>
-      ${this._worldError || !this._world ? '<p role="status">Live evidence unavailable or stale.</p>' : ""}
+      ${liveWorld ? "" : worldGeneration && !generationMatches
+        ? '<p role="status">Rule document and live snapshot differ. Reload the panel to update inspection.</p>'
+        : '<p role="status">Live evidence unavailable or stale.</p>'}
       ${this._inspectionError ? `<p role="alert">${escapeHtml(this._inspectionError)}</p><button class="secondary" data-action="inspection-retry">Retry inspection</button>` :
         result ? `<p role="status">${matches.length} matching entries</p>
           ${matches.length ? `<ul>${matches.map(row =>

@@ -2278,6 +2278,8 @@ class IntentionalWorldView(HomeAssistantView):
             return _error("Integration not configured", "not_configured", 503)
 
         world = engine.world_model()
+        runtime = _runtime_for(hass)
+        world["rule_generation"] = runtime.rule_generation if runtime is not None else None
         entities: dict[str, dict[str, Any]] = {}
         for record in world["desired_records"]:
             target = record["target"]

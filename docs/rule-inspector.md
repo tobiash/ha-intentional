@@ -4,7 +4,7 @@ Open **Inspect rules** from the Intentional overview. Search by rule ID or entit
 ID and use **Show** to focus on dependencies, overlaps, modifiers, or references.
 
 - Dependencies connect literal inputs to authored rules and durable targets.
-  Selector membership can change. Runtime targets reflect the latest world snapshot.
+  Selector membership can change. Runtime targets reflect the latest world snapshot for the same document generation.
 - Definite and possible findings come from document validation. Definite describes
   a static finding, while observed shadowing reports a field provider and losing
   writers from the live snapshot. An observed overlap can be intentional.

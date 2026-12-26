@@ -12,6 +12,7 @@ def test_inspection_is_on_demand_and_preserves_keyboard_focus(page):  # noqa: F8
     page.evaluate("""() => {
       const original = api;
       window.inspections = [];
+      world.rule_generation = "g1";
       window.api = (method, path, data) => {
         if (path !== 'validate') return original(method, path, data);
         inspections.push(data);
@@ -76,3 +77,32 @@ def test_inspection_can_retry_and_reports_invisible_state(page):  # noqa: F811
     page.get_by_label("Show", exact=True).select_option("references")
     assert page.get_by_text("State not visible", exact=True).is_visible()
     assert page.get_by_text("sensor.missing · occupied", exact=False).is_visible()
+
+
+def test_inspection_does_not_join_runtime_targets_from_a_different_generation(page):  # noqa: F811
+    page.evaluate("""() => {
+      const original = api;
+      window.api = (method, path, data) => path === 'validate' ? {
+        inspection: [{id:'occupied', rule_id:'occupied', inputs:['binary_sensor.motion'],
+          target:'light.desk', dynamic_targets:true, enabled:true, modifiers:[]}]
+      } : original(method, path, data);
+      world.rule_generation = 'g1';
+      world.authored_rules[0].targets = ['light.desk', 'light.initial_member'];
+      panel.hass = hass;
+    }""")
+    page.get_by_role("button", name="Inspect rules").click()
+    page.get_by_text("runtime targets: light.initial_member", exact=False).wait_for()
+    search = page.get_by_role("searchbox")
+    search.focus()
+    page.evaluate("""async () => {
+      world.rule_generation = 'g2';
+      world.authored_rules[0].targets = ['light.replacement'];
+      world.targets[0].fields[0].losing_providers = [{rule_id:'backup'}];
+      await panel._refreshWorld();
+    }""")
+    assert page.get_by_text("Rule document and live snapshot differ.", exact=False).is_visible()
+    assert page.get_by_text("binary_sensor.motion → occupied → light.desk", exact=False).is_visible()
+    assert page.get_by_text("runtime targets:", exact=False).count() == 0
+    assert page.get_by_text("light.replacement", exact=False).count() == 0
+    assert page.get_by_text("Observed shadowing").count() == 0
+    assert search.evaluate("node => node === node.getRootNode().activeElement")

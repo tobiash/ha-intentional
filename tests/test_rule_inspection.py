@@ -50,7 +50,12 @@ async def test_validate_inspection_maps_inputs_outputs_and_preserves_warnings() 
     group = next(row for row in rows if row["rule_id"] == "group")
     assert group["inputs"] == []
     assert group["dynamic_inputs"]
-    assert any(item["code"] == "same_target_field_shadowing" for item in body["warnings"])
+    overlap = next(
+        item for item in body["warnings"]
+        if item["code"] == "same_target_field_shadowing" and item["rule_ids"] == ["always", "group"]
+    )
+    assert overlap["certainty"] == "possible"
+    assert overlap["basis"] != "both_unconditional"
 
     request.inspect = False
     baseline = await IntentionalValidateView().post(request)
