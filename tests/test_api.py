@@ -514,7 +514,7 @@ def test_all_views_require_auth() -> None:
         assert view_cls.requires_auth is True, f"{view_cls.__name__} must require auth"
 
 
-def test_rule_document_response_has_no_file_semantics() -> None:
+async def test_rule_document_response_has_no_file_semantics(hass) -> None:
     from custom_components.intentional.api import _rule_document_response
 
     store = SimpleNamespace(
@@ -524,12 +524,13 @@ def test_rule_document_response_has_no_file_semantics() -> None:
         authoring_rules=lambda: [{"id": "one", "definition": {"when": "sensor.x == 'on'"}}],
     )
 
-    assert _rule_document_response(store) == {
+    assert await _rule_document_response(hass, store) == {
         "contents": store.contents,
         "size": len(store.contents.encode("utf-8")),
         "generation": "abc123",
         "rule_count": 1,
         "authored_rules": store.authoring_rules(),
+        "guided_fields": [],
         "source": "storage",
     }
 
