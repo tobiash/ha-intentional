@@ -123,6 +123,7 @@ from .document_validation import (  # noqa: TID252
     load_and_preflight_document,
     validate_document,
 )
+from .guided_fields import guided_rule_fields  # noqa: TID252
 from .ha_migration import MAX_SOURCE_BYTES, convert_automation, source_fingerprint  # noqa: TID252
 
 MAX_MIGRATION_AUTOMATIONS = 500
@@ -603,7 +604,7 @@ class IntentionalRuleDocumentView(HomeAssistantView):
             return _error(
                 "Rule document is only available for storage-backed rules", "not_available", 404
             )
-        return web.json_response(_rule_document_response(store))
+        return web.json_response(await _rule_document_response(hass, store))
 
     @require_admin
     async def put(self, request: web.Request) -> web.Response:
@@ -638,7 +639,7 @@ class IntentionalRuleDocumentView(HomeAssistantView):
             return _error(err, "validation_failed", 400)
         if reload_error is not None:
             return _error(f"Reload failed: {reload_error}", "reload_failed", 500)
-        return web.json_response({"status": "saved", **_rule_document_response(store)}, status=200)
+        return web.json_response({"status": "saved", **await _rule_document_response(hass, store)}, status=200)
 
     @require_admin
     async def delete(self, request: web.Request) -> web.Response:
@@ -672,7 +673,7 @@ class IntentionalRuleDocumentView(HomeAssistantView):
             return _error(err, "delete_failed", 500)
         if reload_error is not None:
             return _error(f"Reload failed: {reload_error}", "reload_failed", 500)
-        return web.json_response({"status": "deleted", **_rule_document_response(store)})
+        return web.json_response({"status": "deleted", **await _rule_document_response(hass, store)})
 
 
 class IntentionalRuleView(HomeAssistantView):
@@ -2506,15 +2507,18 @@ def _rule_to_api_dict(rule: Any) -> dict[str, Any]:
     }
 
 
-def _rule_document_response(store: StorageRuleStore) -> dict[str, Any]:
-    return {
-        "contents": store.contents,
-        "size": len(store.contents.encode("utf-8")),
+async def _rule_document_response(hass: HomeAssistant, store: StorageRuleStore) -> dict[str, Any]:
+    contents = store.contents
+    response = {
+        "contents": contents,
+        "size": len(contents.encode("utf-8")),
         "generation": store.generation,
         "rule_count": len(store.list_rules()),
         "authored_rules": store.authoring_rules(),
         "source": "storage",
     }
+    response["guided_fields"] = await hass.async_add_executor_job(guided_rule_fields, contents)
+    return response
 
 
 def _preview_engine(

@@ -75,6 +75,7 @@ class IntentionalPanel extends HTMLElement {
     this._previewRequest = 0;
     this._formEdited = false;
     this._visualModeError = "";
+    this._guidedValues = new Map();
     this._migration = { automations: [], selected: "", inspection: null, proposal: null, loading: "" };
     this._alerts = [];
     this._resolvedAlertsVisible = 0;
@@ -832,7 +833,59 @@ class IntentionalPanel extends HTMLElement {
     this._render();
   }
 
+  _availableGuidedFields() {
+    if (this._document?.contents !== this._contents) return [];
+    return this._document?.guided_fields?.find(rule => rule.id === this._selectedRuleId)?.fields || [];
+  }
+
+  _showGuidedFields() {
+    if (this._dirty || this._busy || !this._availableGuidedFields().length) return;
+    this._guidedValues.clear();
+    this._editorMode = "partial";
+    this._screen = "edit";
+    this._error = "";
+    this._render();
+  }
+
+  _updateGuidedField(index, value) {
+    if (this._editorMode !== "partial" || this._busy) return;
+    const field = this._availableGuidedFields()[index];
+    if (!field) return;
+    if (field.kind === "int" && guidedIntegerIsValid(field, value)) value = String(Number(value));
+    if (field.kind === "bool" && !["true", "false"].includes(value)) return;
+    if (field.kind.startsWith("state-") && !["on", "off"].includes(value)) return;
+    if ((this._guidedValues.get(index) ?? field.value) === value) return;
+    if (value === field.value) this._guidedValues.delete(index);
+    else this._guidedValues.set(index, value);
+    this._markDirty();
+    this._dirty = this._guidedValues.size > 0;
+    this._render();
+  }
+
+  _guidedCandidate() {
+    if (!this._guidedValues.size) return this._contents;
+    const edits = this._availableGuidedFields().flatMap((field, index) =>
+      this._guidedValues.has(index) && guidedIntegerIsValid(field, this._guidedValues.get(index))
+        ? [{ ...field, draft: this._guidedValues.get(index) }] : []
+    ).sort((a, b) => a.start - b.start);
+    const source = Array.from(this._contents);
+    const parts = [];
+    let cursor = 0;
+    for (const { start, end, kind, draft } of edits) {
+      parts.push(source.slice(cursor, start).join(""));
+      if (kind === "int") parts.push(String(Number(draft)));
+      else if (kind === "bool") parts.push(draft);
+      else if (kind === "state-bool") parts.push(draft === "on" ? "true" : "false");
+      else parts.push(JSON.stringify(draft).replace(/[\u007f-\u009f\u2028\u2029\ufffe\uffff]/g,
+        char => "\\u" + char.charCodeAt(0).toString(16).padStart(4, "0")));
+      cursor = end;
+    }
+    parts.push(source.slice(cursor).join(""));
+    return parts.join("");
+  }
+
   _candidateContents() {
+    if (this._editorMode === "partial") return this._guidedCandidate();
     if (this._editorMode === "document") return this._contents;
     if (!this._selectedRuleId) return this._contents;
     const ruleContents = this._editorMode === "visual" && this._formEdited ? stringifyRule(this._selectedRuleForm) : this._selectedRuleContents;
@@ -841,6 +894,12 @@ class IntentionalPanel extends HTMLElement {
   }
 
   _validateLocally() {
+    if (this._editorMode === "partial") {
+      return this._availableGuidedFields().flatMap((field, index) =>
+        guidedIntegerIsValid(field, this._guidedValues.get(index) ?? field.value)
+          ? [] : [`${field.label} must be a whole number from 0 to ${field.maximum}.`]
+      );
+    }
     if (this._editorMode !== "visual" || !this._selectedRuleForm) return [];
     const errors = [];
     const form = this._selectedRuleForm;
@@ -1313,7 +1372,7 @@ class IntentionalPanel extends HTMLElement {
         ${editorError ? `<p class="muted">${escapeHtml(editorError)}</p>` : ""}
         <div class="actions"><button class="secondary small" data-action="show-yaml-rule">View source</button>${editorError ? "" : `<button class="secondary small" data-action="edit-section" data-section="conditions">Change when this applies</button><button class="secondary small" data-action="edit-section" data-section="targets">Change desired state</button><button class="secondary small" data-action="edit-section" data-section="hold">Change how long it stays active</button><button class="secondary small" data-action="edit-section" data-section="enabled">Enable or disable this rule</button>`}</div>
       </details>
-      <div class="rule-detail-actions"><button data-action="edit-rule">${editorError ? "Edit YAML" : "Edit rule"}</button></div>
+      <div class="rule-detail-actions"><button data-action="edit-rule">${editorError && !this._availableGuidedFields().length ? "Edit YAML" : "Edit rule"}</button></div>
     </article>`;
   }
 
@@ -1529,6 +1588,7 @@ class IntentionalPanel extends HTMLElement {
 
   _renderEditor() {
     if (this._editorMode === "document") return this._renderDocumentEditor();
+    if (this._editorMode === "partial") return this._renderGuidedFields();
     if (this._editorMode === "yaml") return this._renderYamlRuleEditor();
     if (!this._selectedRuleForm) return this._renderOverview();
     return this._renderVisualEditor();
@@ -1832,13 +1892,37 @@ class IntentionalPanel extends HTMLElement {
     `;
   }
 
+  _renderGuidedFields() {
+    const controls = this._availableGuidedFields().map((field, index) => {
+      const value = this._guidedValues.get(index) ?? field.value;
+      const attrs = `data-guided-field="${index}" data-focus-key="guided-${index}" ${this._busy ? "disabled" : ""}`;
+      const choices = field.kind === "bool" ? [["true", "Enabled"], ["false", "Disabled"]]
+        : field.kind.startsWith("state-") ? [["on", "On"], ["off", "Off"]] : null;
+      const control = choices
+        ? `<select ${attrs}>${choices.map(([key, label]) => `<option value="${key}" ${value === key ? "selected" : ""}>${label}</option>`).join("")}</select>`
+        : `<input ${attrs} ${field.kind === "int" ? `type="number" min="0" max="${field.maximum}" required` : ""} value="${escapeHtml(value)}">`;
+      return `<label class="field"><span>${escapeHtml(field.label)}</span>${control}</label>`;
+    });
+    return `
+      <section class="card editor-stack" aria-labelledby="guided-heading">
+        ${this._renderEditBack()}
+        <div class="card-header">
+          <h2 id="guided-heading">Edit rule fields</h2>
+          <button class="secondary small" data-action="guided-document" ${this._busy ? "disabled" : ""}>Document YAML</button>
+        </div>
+        <div class="form-grid" data-guided-fields>${controls.join("")}</div>
+      </section>
+    `;
+  }
+
   _renderYamlRuleEditor() {
+    const guided = this._visualModeError && !this._dirty && this._availableGuidedFields().length;
     return `
       <section class="card editor">
         ${this._renderEditBack()}
         <div class="card-header">
           <h2 id="rule-yaml-heading">Rule YAML</h2>
-          <div class="actions"><button class="secondary small" data-action="show-visual-rule">Guided editor</button><button class="secondary small" data-action="show-document">Document YAML</button></div>
+          <div class="actions">${guided ? `<button class="secondary small" data-action="show-guided-fields">Edit rule fields</button>` : `<button class="secondary small" data-action="show-visual-rule">Guided editor</button>`}<button class="secondary small" data-action="show-document">Document YAML</button></div>
         </div>
         ${this._visualModeError ? `<div class="warning-box">${escapeHtml(this._visualModeError)}</div>` : ""}
         <textarea class="yaml-editor" aria-labelledby="rule-yaml-heading" data-focus-key="rule-yaml" spellcheck="false">${escapeHtml(this._selectedRuleContents)}</textarea>
@@ -2029,6 +2113,9 @@ class IntentionalPanel extends HTMLElement {
     listen(this.shadowRoot.querySelector('[data-live-region="inspector"]'), "toggle", event => {
       if (event.target.open && !this._historyLoaded && !this._historyLoading) void this._loadHistory();
     });
+    listen(this.shadowRoot.querySelector("[data-guided-fields]"), "input", event => {
+      this._updateGuidedField(Number(event.target.dataset.guidedField), event.target.value);
+    });
     if (!preserveEditor) listen(this.shadowRoot.querySelector("textarea.yaml-editor"), "input", (event) => {
       if (this._editorMode === "document") this._contents = event.target.value;
       else this._selectedRuleContents = event.target.value;
@@ -2212,6 +2299,13 @@ class IntentionalPanel extends HTMLElement {
     if (action === "rollback-apply") this._applyRollback();
     if (action === "new-rule") this._newRule();
     if (action === "show-document") this._showDocument();
+    if (action === "show-guided-fields") this._showGuidedFields();
+    if (action === "guided-document" && this._editorMode === "partial" && !this._busy && !this._validateLocally().length) {
+      this._contents = this._guidedCandidate();
+      this._editorMode = "document";
+      this._selectedRuleId = "";
+      this._render();
+    }
     if (action === "show-yaml-rule") this._showYamlRule();
     if (action === "show-visual-rule") this._showVisualRule();
     if (action === "leave-edit" && (!this._dirty || confirm("Leave the editor? Your unsaved draft will be preserved."))) {
@@ -2239,7 +2333,15 @@ class IntentionalPanel extends HTMLElement {
         }
       }
     }
-    if (action === "edit-rule") { this._screen = "edit"; this._render(); this._queueValidate(); }
+    if (action === "edit-rule") {
+      if (this._editorMode === "yaml" && this._visualModeError && !this._dirty && this._availableGuidedFields().length) {
+        this._showGuidedFields();
+      } else {
+        this._screen = "edit";
+        this._render();
+        this._queueValidate();
+      }
+    }
     if (action === "add-condition") this._mutateForm((form) => form.conditions.push({ entity: "", operator: "is", value: "on" }));
     if (action === "remove-condition") this._mutateForm((form) => form.conditions.splice(Number(button.dataset.index), 1));
     if (action === "add-intent") this._mutateForm((form) => form.intents.push({ target: "", fields: [{ name: "state", operator: "value", value: "on" }], transitionAssert: "", transitionChange: "", transitionWithdraw: "", ttl: "", manualOverrideTtl: "", linger: "", easing: "linear" }));
@@ -3022,6 +3124,10 @@ function extractInlineList(contents, key) {
 function objectToFields(object) {
   const fields = Object.entries(object || {}).map(([name, value]) => ({ name, operator: "value", value: Array.isArray(value) ? `[${value.join(", ")}]` : String(value) }));
   return fields.length ? fields : [{ name: "state", operator: "value", value: "on" }];
+}
+
+function guidedIntegerIsValid(field, value) {
+  return field.kind !== "int" || (/^\d+$/.test(value) && Number(value) <= field.maximum);
 }
 
 function inputField(label, field, value, placeholder = "", help = "") {
