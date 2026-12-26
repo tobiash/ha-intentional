@@ -40,7 +40,7 @@ def read_text(path: Path, limit: int) -> str:
     return raw.decode("utf-8")
 
 
-def check_yaml(contents: str, *, rules: bool = False) -> None:
+def check_yaml(contents: str, *, rules: bool = False, unique_keys: bool = False) -> None:
     if len(contents.encode("utf-8")) > MAX_YAML_BYTES:
         raise ReplayInputError("YAML exceeds 128 KiB")
     depth = 0
@@ -78,6 +78,14 @@ def check_yaml(contents: str, *, rules: bool = False) -> None:
         while pending:
             node = pending.pop()
             if isinstance(node, yaml.MappingNode):
+                if unique_keys:
+                    keys = set()
+                    for key, _ in node.value:
+                        if not isinstance(key, yaml.ScalarNode) or key.tag != "tag:yaml.org,2002:str":
+                            raise ReplayInputError("rule mapping keys must be strings")
+                        if key.value in keys:
+                            raise ReplayInputError("duplicate YAML mapping key")
+                        keys.add(key.value)
                 for key, value in node.value:
                     pending.extend((key, value))
             elif isinstance(node, yaml.SequenceNode):
@@ -101,9 +109,9 @@ def check_yaml(contents: str, *, rules: bool = False) -> None:
                     raise ReplayInputError("rule declarations and target entries exceed 100")
 
 
-def load_engine(path: Path, start_ms: int) -> Engine:
+def load_engine(path: Path, start_ms: int, *, unique_keys: bool = False) -> Engine:
     contents = read_text(path, MAX_YAML_BYTES)
-    check_yaml(contents, rules=True)
+    check_yaml(contents, rules=True, unique_keys=unique_keys)
     rules = load_rules_from_string(contents)
     if len(rules) > MAX_RULES:
         raise ReplayInputError("rules exceed 100 expanded rules")
@@ -163,7 +171,7 @@ def expression_fields(node: Any) -> set[str]:
     return set()
 
 
-def coverage(engine: Engine, timeline: list[dict[str, Any]], targets: set[str]) -> dict[str, Any]:
+def static_dependencies(engine: Engine) -> tuple[set[str], int]:
     required = set()
     selector_rules = 0
     for rule in engine.loaded_rules():
@@ -184,6 +192,11 @@ def coverage(engine: Engine, timeline: list[dict[str, Any]], targets: set[str]) 
         ):
             selector_rules += 1
 
+    return required, selector_rules
+
+
+def coverage(engine: Engine, timeline: list[dict[str, Any]], targets: set[str]) -> dict[str, Any]:
+    required, selector_rules = static_dependencies(engine)
     initial = set(timeline[0].get("states", {}))
     observed = {key for step in timeline for key in step.get("states", {})}
     actual = {key for step in timeline for key in step.get("actual", {})}

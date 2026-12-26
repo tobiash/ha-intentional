@@ -21,11 +21,16 @@ START = "2026-01-15T18:00:00Z"
 MOTION = "binary_sensor.hall_motion"
 LIGHT = "light.hall"
 TOOLS = {
+    "capture_plan": "Plan a local Recorder capture from rules",
     "replay_capture": "Convert recorder history into a simulator timeline",
     "desktop_author": "Preview and write a lighting draft",
     "replay_diff": "Compare two rule sets on the same timeline",
     "scenario_checks": "Check invariants across bounded action sequences",
     "semantic_roles": "Preview and compile an inventory-based lighting plan",
+    "household_lighting": "Compile a household lighting plan",
+    "load_planning": "Plan energy loads from local inputs",
+    "preference_learning": "Review light preferences from recorded evidence",
+    "migration_shadow": "Compare supported Home Assistant automations in shadow replay",
 }
 
 
