@@ -12,7 +12,7 @@ import pytest
 from tools import preference_export as export
 
 TARGET = "light.office"
-NOW = datetime(2026, 1, 4, 20, 0, 0, 123456, tzinfo=UTC)
+NOW = datetime(2026, 1, 4, 21, 0, 0, 123456, tzinfo=UTC)
 START = NOW.replace(microsecond=123000) - timedelta(hours=72)
 
 
@@ -64,7 +64,14 @@ def run_export(monkeypatch, tmp_path):
 
             def getresponse(self):
                 if self.path.path.startswith("/api/history/period/"):
-                    return Response(history)
+                    start = datetime.fromisoformat(unquote(self.path.path.rsplit("/", 1)[1]))
+                    end = datetime.fromisoformat(parse_qs(self.path.query)["end_time"][0])
+                    rows = history[0] if history else []
+                    times = [(datetime.fromisoformat(row["last_updated"]), row) for row in rows]
+                    prior = [row for at, row in times if at < start]
+                    baseline = [dict(prior[-1], last_updated=start.isoformat())] if prior else []
+                    matching = baseline + [row for at, row in times if start < at < end]
+                    return Response([matching] if matching else [])
                 assert self.path.path == "/api/intentional/decision_log"
                 response = Response(events)
                 response.status = status
@@ -108,10 +115,10 @@ def envelope(events):
 @pytest.mark.parametrize("competing", [False, True])
 def test_export_runs_real_learner(run_export, tmp_path, capsys, competing):
     run, calls = run_export
-    rows = [snapshot(START, 200)]
+    rows = [snapshot(START - timedelta(seconds=1), 100), snapshot(START, 200)]
     events = []
     for day in range(3):
-        at = START.replace(hour=21, minute=30) + timedelta(days=day)
+        at = START.replace(hour=21, minute=35) + timedelta(days=day)
         rows.extend([snapshot(at, 100), snapshot(at + timedelta(minutes=5), 200)])
         events.append(decision(at))
         if competing:
@@ -129,13 +136,21 @@ def test_export_runs_real_learner(run_export, tmp_path, capsys, competing):
     assert history_query["filter_entity_id"] == [TARGET]
     assert history_query["significant_changes_only"] == ["0"]
     assert history_query["end_time"] == [NOW.replace(microsecond=123001).isoformat()]
-    assert parse_qs(calls[1].query) == {
+    probe_at = START + timedelta(microseconds=1)
+    assert unquote(calls[1].path).endswith(probe_at.isoformat())
+    assert parse_qs(calls[1].query)["end_time"] == [
+        (probe_at + timedelta(microseconds=1)).isoformat()
+    ]
+    assert parse_qs(calls[2].query) == {
         "target": [TARGET],
         "limit": ["500"],
         "since_ms": [str((START - export.EPOCH) // export.MILLISECOND)],
         "until_ms": [str((NOW - export.EPOCH) // export.MILLISECOND + 1)],
     }
     command = shlex.split(result.out)
+    assert command[command.index("--capture") + 1] == (START + timedelta(minutes=30)).isoformat(
+        timespec="milliseconds"
+    )
     review = subprocess.run(command + ["--draft"], capture_output=True, text=True, check=True)
     if competing:
         assert not review.stdout
@@ -178,5 +193,40 @@ def test_failed_export_leaves_no_files(run_export, tmp_path, capsys, failure):
     result = capsys.readouterr()
     assert not result.out
     assert "test-token" not in result.err
-    assert len(calls) == (1 if failure == "missing-baseline" else 2)
+    assert len(calls) == (2 if failure == "missing-baseline" else 3)
     assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("edge", ["start", "end"])
+def test_boundary_dimming_cannot_complete_third_day(run_export, capsys, edge):
+    run, _ = run_export
+    rows = [snapshot(START, 200)]
+    events = []
+    if edge == "start":
+        first = START + timedelta(minutes=1)
+    else:
+        first = NOW.replace(microsecond=123000) - timedelta(days=2, minutes=1)
+    for day in range(3):
+        at = first + timedelta(days=day)
+        rows.extend([snapshot(at, 100), snapshot(at + timedelta(seconds=30), 200)])
+        events.append(decision(at))
+    run([rows], envelope(events))
+    command = shlex.split(capsys.readouterr().out)
+    review = subprocess.run(command + ["--draft"], capture_output=True, text=True, check=True)
+    assert not review.stdout
+    assert "outside complete capture window" in review.stderr
+
+
+def test_margin_override_can_still_veto_reviewable_dimming(run_export, capsys):
+    run, _ = run_export
+    rows = [snapshot(START, 200)]
+    events = [decision(START + timedelta(minutes=15))]
+    for day in range(3):
+        at = START + timedelta(days=day, minutes=35)
+        rows.extend([snapshot(at, 100), snapshot(at + timedelta(seconds=30), 200)])
+        events.append(decision(at))
+    run([rows], envelope(events))
+    command = shlex.split(capsys.readouterr().out)
+    review = subprocess.run(command + ["--draft"], capture_output=True, text=True, check=True)
+    assert not review.stdout
+    assert "multiple overrides in one session" in review.stderr

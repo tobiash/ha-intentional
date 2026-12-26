@@ -18,14 +18,17 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 if __package__:
     from . import replay_capture
     from .entity_ids import valid_entity_id
+    from .preference_learning import SESSION
 else:
     import replay_capture
     from entity_ids import valid_entity_id
+    from preference_learning import SESSION
 
 CaptureError = replay_capture.CaptureError
 
 EVENT_LIMIT = 500
 MILLISECOND = timedelta(milliseconds=1)
+SESSION_MARGIN = SESSION * MILLISECOND
 EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 EVENT_KINDS = {
     "cause_changed",
@@ -158,6 +161,33 @@ def validate_history(history, target):
                 raise CaptureError("Malformed Recorder brightness.")
 
 
+def recorder_history(start, end, target, allowlist, environment):
+    history = replay_capture.fetch_history(start, end, allowlist, environment=environment)
+    validate_history(history, target)
+
+    # Recorder selects its baseline strictly before the request start and
+    # changes strictly after it. Probe one microsecond later to obtain the
+    # missing state at start, keeping the main response's later changes.
+    probe_at = start + timedelta(microseconds=1)
+    probe = replay_capture.fetch_history(probe_at, probe_at, allowlist, environment=environment)
+    validate_history(probe, target)
+    baseline = replay_capture.collect(probe, allowlist, probe_at)[target]
+    if not baseline:
+        raise CaptureError("Recorder has no start snapshot. Coverage may be incomplete.")
+    rows = [
+        row
+        for series in history
+        for row in series
+        if replay_capture.instant(row.get("last_updated", row.get("last_changed"))) > start
+    ]
+    return [
+        [
+            {"entity_id": target, "last_updated": start.isoformat(), **baseline[max(baseline)]},
+            *rows,
+        ]
+    ]
+
+
 def write_exports(timeline, events):
     directory = Path(tempfile.mkdtemp(prefix="preference-export-", dir=Path.cwd()))
     try:
@@ -179,15 +209,15 @@ def write_exports(timeline, events):
 def main():
     cli = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     cli.add_argument("--target", required=True, action="append", metavar="LIGHT")
-    cli.add_argument("--hours", required=True, type=int, help="Recent whole hours (1–168)")
+    cli.add_argument("--hours", required=True, type=int, help="Recent whole hours (2–168)")
     cli.add_argument("--timezone", required=True, help="Home Assistant IANA zone")
     args = cli.parse_args()
     if len(args.target) != 1 or not valid_entity_id(
         args.target[0], domains=("light",), ascii_only=True
     ):
         cli.error("select exactly one light with --target")
-    if not 1 <= args.hours <= 168:
-        cli.error("--hours must be between 1 and 168")
+    if not 2 <= args.hours <= 168:
+        cli.error("--hours must be between 2 and 168")
     target = args.target[0]
 
     try:
@@ -197,13 +227,11 @@ def main():
         end = now.replace(microsecond=now.microsecond // 1000 * 1000)
         start = end - timedelta(hours=args.hours)
         allowlist = {target: {"brightness"}}
-        history = replay_capture.fetch_history(start, end, allowlist, environment=environment)
-        validate_history(history, target)
-        timeline, missing = replay_capture.capture(
-            history, allowlist, start, end, zone, allow_missing=True
+        history = recorder_history(start, end, target, allowlist, environment)
+        review_start = start + SESSION_MARGIN
+        timeline, _ = replay_capture.capture(
+            history, allowlist, review_start, end - SESSION_MARGIN, zone
         )
-        if missing:
-            raise CaptureError("Recorder has no start snapshot. Coverage may be incomplete.")
         events = fetch_events(
             origin,
             environment["HASS_TOKEN"],
@@ -235,7 +263,7 @@ def main():
                 "--events",
                 str(directory / "events.json"),
                 "--capture",
-                start.isoformat(timespec="milliseconds"),
+                review_start.isoformat(timespec="milliseconds"),
                 str(directory / "timeline.json"),
                 "--target",
                 target,

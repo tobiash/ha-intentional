@@ -35,3 +35,6 @@ coverage.xml
 # Local rule directories (for development)
 local_rules/
 *.local.yaml
+
+# Private preference review exports
+preference-export-*/

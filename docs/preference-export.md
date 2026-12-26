@@ -3,23 +3,30 @@
 From the repository on your desktop, set `HASS_URL` to your Home Assistant
 HTTPS origin and provide an HA admin bearer token privately through
 `HASS_TOKEN`. Use a certificate trusted by Python. The decision-log endpoint
-requires admin access. The exporter makes two GET requests and follows no redirects.
+requires admin access. The exporter uses GET requests and follows no redirects.
 
 ```sh
 PYTHONPATH=src:. python -m tools.preference_export \
   --target light.office --hours 72 --timezone Europe/Berlin
 ```
 
-Choose one light, 1–168 whole hours and the IANA timezone configured in Home
-Assistant. The capture ends at the desktop's current UTC time rounded down to
+Choose one light, 2–168 whole hours and the IANA timezone configured in Home
+Assistant. The requested period ends at the desktop's current UTC time rounded down to
 a millisecond. Keep the desktop and HA clocks synchronized. Recorder must
 include the light and its attribute changes. The export needs a starting
-snapshot and refuses a decision-log response at the result limit or a capture
-that exceeds replay limits. Retry with fewer hours if the response is too large.
+snapshot. A narrow second Recorder query recovers a change recorded exactly
+at the request start. The exporter refuses a decision-log response at the
+result limit or a capture that exceeds replay limits. Retry with fewer hours if
+the response is too large.
+
+The review timeline leaves 30 minutes at each end of the requested period for
+session context. The decision log still covers the full period, so overrides in
+those margins can veto nearby matches. The learner also needs its usual
+brightness evidence before and after each candidate.
 
 A successful run creates a private `preference-export-*` directory in the
-current directory and prints an exact command for the offline learner. Run
-that command when ready to review the evidence. The two JSON files contain
+current directory, ignored by Git by default, and prints an exact command for
+the offline learner. Run it when ready to review the evidence. The two JSON files contain
 the selected light's state and brightness timeline and the event timestamps,
 target, source, kind and withdrawal flags. They can reveal household activity.
 
