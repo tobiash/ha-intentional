@@ -52,7 +52,9 @@ def test_guided_fields_preserve_source_and_reuse_review_and_save() -> None:
       change("light.one · Brightness percent", "35");
       const calls = [];
       panel._api = async (method, path, data) => {
-        calls.push([method, path, data.contents, data.expected_generation]);
+        calls.push([method, path, data?.contents, data?.expected_generation]);
+        if (path === "preview") return {valid: true, preview: []};
+        if (path === "world") return {desired_records: []};
         if (path === "rules/document") return {contents: data.contents, generation: "g2"};
         return {valid: true};
       };
@@ -73,6 +75,7 @@ def test_guided_fields_preserve_source_and_reuse_review_and_save() -> None:
     assert result["calls"] == [
         ["POST", "validate", expected, None],
         ["POST", "preview", expected, None],
+        ["GET", "world", None, None],
         ["POST", "validate", expected, None],
         ["PUT", "rules/document", expected, "g1"],
     ]
