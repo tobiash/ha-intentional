@@ -153,6 +153,16 @@ rules:
 
 See [`docs/rules.md`](docs/rules.md) for the Rule reference, [`docs/alerting.md`](docs/alerting.md) for Alert lifecycle and routing, and [`examples/`](examples/) for copyable examples.
 
+## Panel and desktop guides
+
+In Home Assistant, start with [rule recipes](docs/rule-recipes.md), [draft previews](docs/draft-impact.md), [repair suggestions](docs/repair-advisor.md), or [temporary dashboard adjustments](docs/quick-adjust.md). See [live updates](docs/live-updates.md) for how the panel refreshes.
+
+The optional desktop utilities require a repository checkout. Try the [offline workflow](docs/desktop-workflow.md) or [English and German rule authoring](docs/desktop-assistant.md) with optional manual JSON exchange. Explore [semantic roles](docs/semantic-roles.md), [household lighting preferences](docs/household-preferences.md), and [energy load planning](docs/load-planning.md).
+
+For history-based review, see [migration shadow comparisons](docs/migration-shadow.md), [Recorder capture planning](docs/capture-plan.md), [replay capture](docs/replay-capture.md), [replay diff](docs/replay-diff.md), and [preference evidence export](docs/preference-export.md). Preference export requires opt-in use with authenticated access to your Home Assistant instance.
+
+For contributors, see [desktop input validation](docs/desktop-ids.md), [timestamp handling](docs/desktop-clocks.md), [panel modules](docs/panel-modules.md), and [browser test stability](docs/browser-stability.md).
+
 ## Generated Values
 
 Use field-local `generate` when an active intent should vary durable desired state over time, such as an ambient monitor backlight:

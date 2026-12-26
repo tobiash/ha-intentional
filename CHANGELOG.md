@@ -5,6 +5,25 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.19.0] - 2026-12-26
+
+### Home Assistant
+
+- Open **Create rule** from the overview and choose a guided starter recipe with current entity choices and keyboard access. (#20, #32)
+- Inspect supported issues and review suggested repairs on demand. Draft previews resolve selectors against current entities for administrators and cover a bounded horizon. (#18, #22)
+- Administrators can request timed on, off, or brightness adjustments for a managed light from the dashboard card. Rule authority and configured limits still apply. (#19)
+- The panel refreshes on Home Assistant WebSocket updates and retries interrupted subscriptions. Chromium regressions run in CI, with more stable browser fixtures and modular panel sources bundled into the shipped panel. (#21, #23, #26, #27)
+
+### Optional desktop utilities
+
+Run these independently from a repository checkout. Review generated drafts before applying them. AI exchange is opt-in and manual.
+
+- Author lighting drafts in English or German, optionally exchange JSON with an AI tool, and try the offline capture, author, compare, and assert workflow. Desktop tools share stricter entity ID and origin checks and validate timestamps consistently. (#12, #24, #25, #28)
+- Compile semantic lighting roles with capability checks, preview household lighting preferences and activity modes, or model energy loads against tariffs, deadlines and power limits. The household and energy planners produce advisory results. (#13–#15)
+- Shadow supported Home Assistant migration proposals against local history. Regenerate older proposals so current trigger checks apply. The comparison covers supported inputs over the captured window. (#17)
+- Export bounded evidence for one light using authenticated Recorder and decision-log reads. Replay diffs can omit Alert annotation text. (#29, #30)
+- Plan Recorder captures from local rules and recover snapshots recorded exactly at the capture start. Review dynamic dependencies and supply any extra capture inputs manually. (#31, #33)
+
 ## [0.18.0] - 2026-12-26
 
 ### Home Assistant panel
