@@ -17,3 +17,12 @@ of withdrawals are unknown. Missing live data is reported explicitly.
 
 Review sends read-only requests. Applying still requires a successful candidate
 preview and uses the existing draft fingerprint and publication generation checks.
+
+Optional world and published validation comparisons time out after 1.5 seconds.
+A live hold, linger or manual override can sustain values the fresh candidate
+evaluation omits. Review reports those omissions as unknown lifecycle impact.
+
+Rules with selectors can make the horizon preview return HTTP 400 with
+`Missing simulated selector memberships`, even when the draft leaves those
+rules unchanged. This is an existing preview limitation. A failed candidate
+preview keeps Apply unavailable.

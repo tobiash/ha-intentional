@@ -20,6 +20,7 @@ async def test_review_endpoints_expose_distinct_actual_and_desired_snapshots() -
 
     current = """- id: desk
   while: {binary_sensor.ready: 'on'}
+  hold: {until: {binary_sensor.release: 'on'}}
   intent: {light.desk: {state: 'on', brightness_pct: 60}}
 """
     engine = Engine()
@@ -52,6 +53,42 @@ async def test_review_endpoints_expose_distinct_actual_and_desired_snapshots() -
     assert [phase["horizon_ms"] for phase in preview["phases"]] == [0, 60000]
     assert dry_run["preview"] == []
     assert engine.export_lifecycle_records() == before
+
+    engine.update_state("binary_sensor.ready", "off")
+    engine.evaluate_all()
+
+    class CommentOnlyRequest(Request):
+        async def json(self):
+            return {"contents": "# comment only\n" + current, "horizons_ms": [0, 60000]}
+
+    held_world = json.loads((await api.IntentionalWorldView().get(request)).body)
+    held_preview = json.loads((await api.IntentionalPreviewView().post(CommentOnlyRequest())).body)
+    assert held_world["targets"][0]["rules"][0]["phase"] == "held"
+    assert held_preview["preview"] == []
+    impact = _run_panel_js(
+        f"compareReviewImpact({json.dumps(held_world)}, {json.dumps(held_preview)})"
+    )
+    assert impact["targets"] == []
+    assert impact["history"][0]["target"] == "light.desk"
+
+    class SelectorRequest(Request):
+        async def json(self):
+            return {
+                "contents": """# comment only
+- id: desk
+  while: {binary_sensor.ready: 'on'}
+  intent:
+    select:
+      - domain: light
+        area: office
+        brightness_pct: 60
+""",
+                "horizons_ms": [0, 60000],
+            }
+
+    selector_response = await api.IntentionalPreviewView().post(SelectorRequest())
+    assert selector_response.status == 400
+    assert "Missing simulated selector memberships" in selector_response.text
 
 
 def test_review_renders_candidate_delta_with_effects_and_separate_drift() -> None:

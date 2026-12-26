@@ -573,9 +573,9 @@ class IntentionalPanel extends HTMLElement {
       }
       if (!Array.isArray(preview.preview)) throw new Error("Candidate impact is unavailable. Try reviewing again.");
       const [world, baseline] = await Promise.all([
-        this._api("GET", "world").catch(() => null),
+        optionalReviewComparison(this._api("GET", "world")),
         typeof published === "string" && Array.isArray(candidateRules)
-          ? this._api("POST", "validate", { contents: published }).catch(() => null) : null,
+          ? optionalReviewComparison(this._api("POST", "validate", { contents: published })) : null,
       ]);
       if (request !== this._previewRequest || candidateFingerprint(this._candidateContents()) !== fingerprint) return;
       this._preview = {
@@ -2092,11 +2092,13 @@ class IntentionalPanel extends HTMLElement {
     ).join("")}</dl>`;
     const targets = impact.targets.map(({target, label, changes}) =>
       `<section><h3>${escapeHtml(this._friendlyName(target))} · ${label}</h3>${fields(changes)}</section>`).join("");
+    const history = impact.history.map(({target, changes}) =>
+      `<section><h3>${escapeHtml(this._friendlyName(target))} · Lifecycle impact unknown</h3>${fields(changes, "Unknown")}</section>`).join("");
     const effects = impact.effects.map(({effect, horizon}) =>
       `<li>${escapeHtml(`${effect.domain}.${effect.service} · ${effect.rule_id}`)} · ${horizon === 0 ? "Now" : `By ${horizon / 1000} s`}${effect.target ? ` · ${escapeHtml(formatValue(effect.target))}` : ""}</li>`).join("");
     return `<div class="consequences"><h2>Live impact preview</h2>
       ${impact.baselineKnown ? `<p>Current desired → candidate desired</p>
-        ${targets || "<p>No resolved desired-state changes in this snapshot.</p>"}`
+        ${targets}${history}${!targets && !history ? "<p>No resolved desired-state changes in this snapshot.</p>" : ""}`
         : '<p role="status">Current desired state is unavailable. Changes and withdrawals could not be compared.</p>'}
       ${impact.drift.length ? `<details data-key="review-drift"><summary>Existing drift (${impact.drift.length} ${impact.drift.length === 1 ? "target" : "targets"})</summary>
         <p>Actual → unchanged desired</p>${impact.drift.map(({target, changes}) =>
@@ -3665,6 +3667,20 @@ function renderSourceChanges(before, after) {
   return `<h3>Before</h3><pre>${block(left)}</pre><h3>After</h3><pre>${block(right)}</pre>`;
 }
 
+async function optionalReviewComparison(request) {
+  let timeout;
+  try {
+    return await Promise.race([
+      request,
+      new Promise(resolve => { timeout = setTimeout(resolve, 1500, null); }),
+    ]);
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
 function compareReviewModifiers(published, candidate) {
   if (!Array.isArray(published) || !Array.isArray(candidate)) return null;
   const modifiersByRule = rules => new Map(rules.filter(rule => rule.enabled !== false).map(rule => {
@@ -3700,6 +3716,7 @@ function compareReviewImpact(world, preview) {
   const candidate = new Map(preview.preview.map(item => [item.target, item]));
   const targets = [];
   const drift = [];
+  const history = [];
   let actualUnknown = false;
   const equal = (left, right) => left === right || (
     left != null && right != null && typeof left === "object" && typeof right === "object"
@@ -3710,6 +3727,10 @@ function compareReviewImpact(world, preview) {
   if (baselineKnown) {
     for (const target of new Set([...current.keys(), ...candidate.keys()])) {
       const row = candidate.get(target);
+      const projection = projections.get(target);
+      const historyDependent = projection?.manual_override || projection?.rules?.some(rule =>
+        rule.active_intent_count > 0 && ["held", "lingering"].includes(rule.phase));
+      const omitted = [];
       const before = current.get(target) || {};
       const after = row?.desired ?? Object.fromEntries(Object.entries(row?.changes || {}).map(([key, change]) =>
         [change.field || key, change.to]));
@@ -3719,8 +3740,9 @@ function compareReviewImpact(world, preview) {
         const from = before[field];
         const to = after[field];
         if (!equal(from, to)) {
-          const modifiers = projections.get(target)?.fields?.find(item => item.field === field)?.modifiers;
-          changes.push({field, from, to, modifiers});
+          const modifiers = projection?.fields?.find(item => item.field === field)?.modifiers;
+          const destination = to === undefined && historyDependent ? omitted : changes;
+          destination.push({field, from, to, modifiers});
         } else {
           const actual = Object.values(row?.changes || {}).find(change => change.field === field)
             || row?.changes?.[field];
@@ -3737,12 +3759,13 @@ function compareReviewImpact(world, preview) {
         target, changes,
         label: !current.has(target) ? "New desired target" : !row ? "Potential withdrawal" : "Desired values changed",
       });
+      if (omitted.length) history.push({target, changes: omitted});
       if (mismatches.length) drift.push({target, changes: mismatches});
     }
   }
   const effects = (preview.phases || []).flatMap(phase =>
     (phase.effects || []).map(effect => ({effect, horizon: phase.horizon_ms})));
-  return {baselineKnown, targets, drift, effects, actualUnknown};
+  return {baselineKnown, targets, drift, history, effects, actualUnknown};
 }
 
 function summarizePreview(result) {
