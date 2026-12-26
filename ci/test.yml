@@ -1,24 +1,6 @@
 # GitHub Actions workflow for ha-intentional
 #
-# This file lives in ci/test.yml (not .github/workflows/) because
-# the project's GitHub token doesn't have `workflow` scope. The
-# user copies it to .github/workflows/test.yml once they grant the
-# scope. See docs/ci-setup.md for full instructions.
-#
-# ─────────────────────────────────────────────────────────────────
-# How to enable CI (one-time setup)
-# ─────────────────────────────────────────────────────────────────
-# 1. Grant the gh CLI token the `workflow` scope:
-#      gh auth refresh -h github.com -s workflow
-# 2. Push this file to its proper location:
-#      mkdir -p .github/workflows
-#      cp ci/test.yml .github/workflows/test.yml
-#      git add .github/workflows/test.yml
-#      git commit -m "Enable CI workflow"
-#      git push
-# 3. Watch the Actions tab on GitHub — first run takes ~5 minutes
-#    (most of which is installing the full Home Assistant package).
-# ─────────────────────────────────────────────────────────────────
+# The Chromium job is maintained in both workflow copies.
 #
 # What this workflow does
 # ────────────────────────
@@ -29,6 +11,7 @@
 #                         pytest invocation; see test_e2e_config_flow.py
 #                         docstring for why it must be a separate process)
 # 5. Verify             — bundled engine matches the source
+# 6. Chromium           — required Playwright regressions
 #
 # Why three test jobs, not one
 # ────────────────────────────
@@ -169,3 +152,33 @@ jobs:
             htmlcov/
             .coverage
           if-no-files-found: ignore
+
+  browser:
+    name: Chromium regressions
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+          cache: pip
+          cache-dependency-path: |
+            pyproject.toml
+            ci/browser-requirements.txt
+
+      - name: Install browser test dependencies
+        run: python -m pip install -r ci/browser-requirements.txt
+
+      - name: Run Chromium regressions
+        run: |
+          python -m pytest -p tests.require_browser -v \
+            tests/test_*browser*.py tests/test_frontend_groups.py tests/test_frontend_picker.py
