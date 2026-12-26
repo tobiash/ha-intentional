@@ -78,6 +78,7 @@ from .const import (
     STORAGE_KEY,
     STORAGE_VERSION,
 )
+from .decision_log import DecisionLog, decision_log_key
 from .diagnostics import (
     DiagnosticRateLimiter,
     record_diagnostic,
@@ -132,6 +133,7 @@ def _apply_reconciliation_events(
     now_ms: int,
     rate_limiter: DiagnosticRateLimiter | None = None,
     reconciler: Reconciliation | None = None,
+    decision_log: DecisionLog | None = None,
 ) -> None:
     """Apply reconciliation events (overrides) and record diagnostics."""
     for event in events:
@@ -154,6 +156,8 @@ def _apply_reconciliation_events(
             )
             if reconciler is not None and not reconciler.commit_promotion(event, now_ms):
                 raise RuntimeError("Drift promotion changed during locked commit")
+            if decision_log is not None:
+                decision_log.record(event.target, "manual_override", "manual")
             record_diagnostic(
                 hass,
                 "drift_promoted",
@@ -338,8 +342,25 @@ CLEAR_SERVICE_SCHEMA = vol.Schema(
 )
 
 
+_DECISION_LOG_PERSIST = "intentional_decision_log_persist"
+CONFIG_SCHEMA = vol.Schema(
+    {
+        vol.Optional(DOMAIN): vol.Any(
+            None,
+            vol.Schema(
+                {vol.Optional("persist_decision_log", default=False): cv.boolean},
+                extra=vol.ALLOW_EXTRA,
+            ),
+        ),
+    },
+    extra=vol.ALLOW_EXTRA,
+)
+
+
 async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
-    """Set up the integration from YAML (no-op; we use config entries)."""
+    """Read the optional decision history persistence setting."""
+    settings = config.get(DOMAIN) or {}
+    hass.data[_DECISION_LOG_PERSIST] = settings.get("persist_decision_log", False)
     return True
 
 
@@ -371,6 +392,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         writer = domain_data.get(lifecycle_writer_key(entry.entry_id))
         if isinstance(writer, LifecycleWriter):
             await writer.async_close()
+        decision_log = domain_data.get(decision_log_key(entry.entry_id))
+        if decision_log is not None:
+            await decision_log.async_flush()
         _remove_entry_data(hass, entry)
         raise
 
@@ -378,6 +402,16 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 async def _async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Acquire entry resources before starting the long-lived workers."""
     domain_data = hass.data[DOMAIN]
+
+    decision_key = decision_log_key(entry.entry_id)
+    decision_store = Store(hass, 1, decision_key, private=True, atomic_writes=True)
+    persistent = hass.data.get(_DECISION_LOG_PERSIST, False)
+    decision_log = DecisionLog(decision_store if persistent else None)
+    if persistent:
+        await decision_log.async_load()
+    else:
+        await _async_remove_decision_history(decision_store)
+    domain_data[decision_key] = decision_log
 
     rule_dir = entry.data.get(CONF_RULE_DIR, DEFAULT_RULE_DIR)
 
@@ -569,6 +603,7 @@ async def _async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             now_ms=_monotonic_ms(),
             rate_limiter=_diagnostic_rate_limiter,
             reconciler=_reconciler,
+            decision_log=decision_log,
         )
     if alerting.available:
         await alerting.async_observe(
@@ -675,6 +710,13 @@ async def _async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             ),
         )
 
+    def _commit_events(events: list[ReconciliationEvent], now_ms: int) -> None:
+        _apply_reconciliation_events(
+            hass, engine, events, now_ms=now_ms,
+            rate_limiter=_diagnostic_rate_limiter, reconciler=_reconciler,
+            decision_log=decision_log,
+        )
+
     tick_driver = TickDriver(
         hass=hass, engine=engine, runtime=_runtime, reconciler=_reconciler,
         ha_adapter=_ha_adapter, contexts=_intentional_contexts, writer=lifecycle_writer,
@@ -684,15 +726,12 @@ async def _async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         record_activity=lambda previous, statuses: _record_rule_activity_changes(
             hass, statuses, previous
         ),
-        commit_events=lambda events, now_ms: _apply_reconciliation_events(
-            hass, engine, events, now_ms=now_ms,
-            rate_limiter=_diagnostic_rate_limiter, reconciler=_reconciler,
-        ),
+        commit_events=_commit_events,
         dispatch_effects=lambda previous, revision, before_dispatch: _activate_scenes_and_dispatch_effects(
             hass, engine, _intentional_contexts, _runtime, lifecycle_writer,
             previous, revision, before_dispatch=before_dispatch,
         ),
-        clock=_monotonic_ms,
+        clock=_monotonic_ms, decision_log=decision_log,
     )
 
     # Set up services
@@ -706,6 +745,7 @@ async def _async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         lifecycle_writer,
         selector_planner,
         mutation_coordinator,
+        decision_log,
     )
 
     # Register HTTP API views. Guarded for test environments where the
@@ -724,9 +764,13 @@ async def _async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     from .manual_commands import ManualCommands
 
+    def _record_manual_command(target: str) -> None:
+        decision_log.record(target, "manual_override", "manual")
+        record_diagnostic(hass, "manual_command_captured", target=target)
+
     manual_commands = ManualCommands(
         hass, engine, _runtime, _intentional_contexts, lifecycle_writer, _reconciler,
-        lambda target: record_diagnostic(hass, "manual_command_captured", target=target),
+        _record_manual_command,
     )
     entry.async_on_unload(hass.bus.async_listen("call_service", manual_commands.receive))
 
@@ -744,6 +788,7 @@ async def _async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 _runtime,
                 lifecycle_writer,
                 selector_planner,
+                decision_log,
             ),
         )
     )
@@ -851,8 +896,23 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     writer = hass.data[DOMAIN].get(lifecycle_writer_key(entry.entry_id))
     if isinstance(writer, LifecycleWriter):
         await writer.async_close()
+    decision_log = hass.data[DOMAIN].get(decision_log_key(entry.entry_id))
+    if decision_log is not None:
+        await decision_log.async_flush()
     _remove_entry_data(hass, entry)
     return True
+
+
+async def _async_remove_decision_history(store: Store) -> None:
+    try:
+        await store.async_remove()
+    except (HomeAssistantError, OSError):
+        _LOGGER.warning("Could not remove Intentional decision history")
+
+
+async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    """Remove persisted decision history when its config entry is removed."""
+    await _async_remove_decision_history(Store(hass, 1, decision_log_key(entry.entry_id)))
 
 
 @callback
@@ -861,6 +921,7 @@ def _remove_entry_data(hass: HomeAssistant, entry: ConfigEntry) -> None:
     for service in (SERVICE_FIRE, SERVICE_CLEAR, SERVICE_ACTIVATE_SCENE, SERVICE_RELOAD):
         hass.services.async_remove(DOMAIN, service)
     hass.data[DOMAIN].pop(entry.entry_id, None)
+    hass.data[DOMAIN].pop(decision_log_key(entry.entry_id), None)
     hass.data[DOMAIN].pop(rule_store_key(entry.entry_id), None)
     hass.data[DOMAIN].pop(runtime_key(entry.entry_id), None)
     hass.data[DOMAIN].pop(lifecycle_writer_key(entry.entry_id), None)
@@ -1013,6 +1074,7 @@ def _on_ha_state_change_factory(
     runtime: TickRuntime | None = None,
     lifecycle_writer: LifecycleWriter | None = None,
     selector_planner: SelectorMembershipPlanner | None = None,
+    decision_log: DecisionLog | None = None,
 ):
     """Return a state_changed listener that pushes updates into the engine."""
 
@@ -1097,6 +1159,7 @@ def _on_ha_state_change_factory(
                     now_ms=now_ms,
                     rate_limiter=diagnostic_rate_limiter,
                     reconciler=reconciler,
+                    decision_log=decision_log,
                 )
             # Re-evaluate immediately for snappy response
             sync_time_context_into_engine(engine, dt_util.now())
@@ -1316,6 +1379,7 @@ async def _register_services(
     lifecycle_writer: LifecycleWriter,
     selector_planner: SelectorMembershipPlanner,
     mutation_coordinator: RuleMutationCoordinator,
+    decision_log: DecisionLog,
 ) -> None:
     """Register the fire and reload services."""
 
@@ -1354,6 +1418,7 @@ async def _register_services(
                 hold=call.data.get("hold", False),
                 reason=f"Manual fire service at {call.service}",
             )
+            decision_log.record(target, "manual_override", "manual")
             # Force a re-evaluation cycle
             engine.evaluate_all()
             runtime.advance_revision()
@@ -1393,7 +1458,10 @@ async def _register_services(
         target = call.data.get(ATTR_TARGET)
         async with runtime.mutation_lock:
             require_loaded()
+            targets = {intent.target for intent in engine.list_active_user_intents(target)}
             removed = engine.clear_user_intents(target=target)
+            for cleared_target in sorted(targets):
+                decision_log.record(cleared_target, "manual_cleared", "manual")
             engine.evaluate_all()
             runtime.advance_revision()
             lifecycle_writer.mutated()

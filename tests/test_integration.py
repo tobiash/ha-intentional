@@ -1687,3 +1687,52 @@ async def test_restart_at_night_keeps_acknowledged_effect_activation(
     restored.evaluate_all()
     assert not restored.due_effects()
     assert restored.list_rule_statuses()["nighttime"]["active"]
+
+
+async def test_decision_history_records_runtime_and_manual_transitions(hass, config_entry):
+    from homeassistant.exceptions import HomeAssistantError
+
+    from custom_components.intentional.decision_log import decision_log_key
+
+    async def reject(_call):
+        raise HomeAssistantError("private rejection")
+
+    hass.services.async_register("light", "turn_on", reject)
+    hass.states.async_set("light.test", "off")
+    hass.states.async_set("input_boolean.test", "on")
+    await _setup_and_wait(hass, config_entry)
+    history = hass.data[DOMAIN][decision_log_key(config_entry.entry_id)]
+    assert not history.persistent
+    recorded = history.query(target="light.test")
+    assert any(row["kind"] == "cause_changed" and row["rule_id"] == "test-rule" for row in recorded)
+    assert any(row["kind"] == "service_failed" and row["rule_id"] == "test-rule" for row in recorded)
+    assert "private rejection" not in str(recorded)
+
+    await hass.services.async_call(DOMAIN, "fire", {"target": "light.test", "state": "off"}, blocking=True)
+    await hass.services.async_call(DOMAIN, "clear", {"target": "light.test"}, blocking=True)
+    assert [row["kind"] for row in history.query(limit=2)] == ["manual_cleared", "manual_override"]
+
+
+async def test_decision_history_persistence_requires_opt_in(hass, config_entry):
+    from homeassistant.helpers.storage import Store
+    from homeassistant.setup import async_setup_component
+
+    from custom_components.intentional import async_setup
+    from custom_components.intentional.decision_log import decision_log_key
+
+    assert await async_setup_component(hass, DOMAIN, {DOMAIN: {"persist_decision_log": True}})
+    await _setup_and_wait(hass, config_entry)
+    key = decision_log_key(config_entry.entry_id)
+    assert hass.data[DOMAIN][key].persistent
+    await hass.services.async_call(DOMAIN, "fire", {"target": "light.test", "state": "off"}, blocking=True)
+    assert await hass.config_entries.async_unload(config_entry.entry_id)
+
+    await _setup_and_wait(hass, config_entry)
+    assert any(row["kind"] == "manual_override" for row in hass.data[DOMAIN][key].query())
+    assert await hass.config_entries.async_unload(config_entry.entry_id)
+
+    await async_setup(hass, {})
+    await _setup_and_wait(hass, config_entry)
+    assert not hass.data[DOMAIN][key].persistent
+    assert all(row["kind"] != "manual_override" for row in hass.data[DOMAIN][key].query())
+    assert await Store(hass, 1, key).async_load() is None

@@ -1135,11 +1135,17 @@ class Reconciliation:
         *,
         revision_is_current: Callable[[], bool] | None = None,
         before_dispatch: Callable[[], Awaitable[None]] | None = None,
+        resolved_targets: dict[str, Any] | None = None,
     ) -> list[ReconciliationEvent]:
-        """Confirm pending drift, apply resolved targets, and withdraw stale ones."""
+        """Confirm drift and apply or withdraw targets.
+
+        When supplied, resolved_targets receives this cycle's resolutions.
+        They are provisional until the caller checks the revision fence.
+        """
         self._last_reconciliation_now_ms = now_ms
         events: list[ReconciliationEvent] = []
-        resolved_targets: dict[str, Any] = {}
+        if resolved_targets is None:
+            resolved_targets = {}
         self._reclassify_pending_drift(engine, adapter)
         events.extend(self._confirm_pending_drift(engine, adapter, context_tracker, now_ms))
         promoted_targets = {event.target for event in events if event.kind == "drift_promoted"}
