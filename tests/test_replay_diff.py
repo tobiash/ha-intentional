@@ -128,3 +128,51 @@ async def test_withdrawal_plan_change_at_equal_call_count(tmp_path):
     assert comparison["at"]["step"] == 2
     assert comparison["call_counts"] == {}
     assert comparison["reconciliation_withdrawals"][0]["same_count_plan_changed"]
+
+
+@pytest.mark.parametrize(
+    ("samples", "comparable", "inferred"),
+    [(["off"], False, False), (["off", "off"], True, False), (["off", "on"], True, True)],
+)
+async def test_pulse_coverage_requires_comparable_updates(tmp_path, samples, comparable, inferred):
+    rules = tmp_path / "rules.yaml"
+    contents = (EXAMPLES / "baseline.yaml").read_text()
+    rules.write_text(
+        contents.replace("binary_sensor.hall_motion == 'on'", "binary_sensor.hall_motion.changed")
+    )
+    request = {
+        "timeline": [{"states": {"binary_sensor.hall_motion.state": sample}} for sample in samples]
+    }
+    row = (await replay(request, rules, rules, None))["coverage"]["baseline"]
+    pulse = ["binary_sensor.hall_motion.changed"]
+    assert row["comparable_change_pulse_fields"] == (pulse if comparable else [])
+    assert row["inferred_change_pulse_fields"] == (pulse if inferred else [])
+    assert row["static_fields_never_recorded"] == ([] if comparable else pulse)
+
+
+@pytest.mark.parametrize(
+    "contents",
+    ["rules: [{id: !!timestamp private-invalid}]", "rules: [{id: 2026-99-99}]"],
+)
+def test_cli_rejects_yaml_timestamps_without_traceback(tmp_path, contents):
+    rules = tmp_path / "rules.yaml"
+    rules.write_text(contents)
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "tools.replay_diff",
+            str(EXAMPLES / "capture.json"),
+            str(rules),
+            str(EXAMPLES / "candidate.yaml"),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 2
+    assert "unsupported" in result.stderr
+    assert str(tmp_path) not in result.stderr
+    assert "Traceback" not in result.stderr
+    assert "private-invalid" not in result.stderr
+    assert result.stdout == ""

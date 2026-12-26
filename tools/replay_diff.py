@@ -47,6 +47,8 @@ def check_yaml(contents: str, *, rules: bool = False) -> None:
     for index, token in enumerate(yaml.scan(contents)):
         if index >= MAX_YAML_TOKENS:
             raise ReplayInputError("YAML exceeds 8000 tokens")
+        if isinstance(token, yaml.TagToken):
+            raise ReplayInputError("explicit YAML tags are unsupported")
         if isinstance(token, (yaml.AliasToken, yaml.AnchorToken)):
             raise ReplayInputError("YAML aliases and anchors are unsupported")
         if isinstance(
@@ -71,6 +73,17 @@ def check_yaml(contents: str, *, rules: bool = False) -> None:
             and any(marker in token.value for marker in ("{{", "{%", "{#"))
         ):
             raise ReplayInputError("rule templates are unsupported in deterministic replay")
+    for document in yaml.compose_all(contents, Loader=yaml.SafeLoader):
+        pending = [document]
+        while pending:
+            node = pending.pop()
+            if isinstance(node, yaml.MappingNode):
+                for key, value in node.value:
+                    pending.extend((key, value))
+            elif isinstance(node, yaml.SequenceNode):
+                pending.extend(node.value)
+            elif isinstance(node, yaml.ScalarNode) and node.tag == "tag:yaml.org,2002:timestamp":
+                raise ReplayInputError("implicit YAML timestamps are unsupported; quote dates")
     if rules:
         declarations = 0
         for document in yaml.safe_load_all(contents):
@@ -179,19 +192,29 @@ def coverage(engine: Engine, timeline: list[dict[str, Any]], targets: set[str]) 
         initial.add(clock)
     if any(step.get("time_of_day") is not None for step in timeline):
         observed.add(clock)
-    inferred = {
-        key
-        for key in required
-        if key.endswith(".changed")
-        and key.removesuffix(".changed") + ".state" in observed
-        and key not in observed
+    pulse_sources = {
+        key.removesuffix(".changed") + ".state": key for key in required if key.endswith(".changed")
     }
+    previous_states = {}
+    comparable_pulses = set()
+    inferred_pulses = set()
+    for step in timeline:
+        for key, value in step.get("states", {}).items():
+            if key not in pulse_sources:
+                continue
+            if key in previous_states:
+                pulse = pulse_sources[key]
+                comparable_pulses.add(pulse)
+                if previous_states[key] != value:
+                    inferred_pulses.add(pulse)
+            previous_states[key] = value
     return {
         "static_fields_required": len(required),
         "static_fields_recorded_at_first_step": len(required & initial),
         "static_fields_recorded_later_only": len(required & (observed - initial)),
-        "static_fields_never_recorded": sorted(required - observed - inferred),
-        "inferred_change_pulse_fields": sorted(inferred),
+        "static_fields_never_recorded": sorted(required - observed - comparable_pulses),
+        "comparable_change_pulse_fields": sorted(comparable_pulses),
+        "inferred_change_pulse_fields": sorted(inferred_pulses),
         "rules_with_selector_observations": selector_rules,
         "projected_targets": len(targets),
         "projected_targets_without_initial_actual": sorted(

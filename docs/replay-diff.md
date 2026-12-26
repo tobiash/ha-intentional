@@ -44,8 +44,8 @@ or recipients differ. Alert state and effect outcomes are outside the comparison
 ## Coverage and limits
 
 Coverage counts statically referenced fields present at the first step, first
-supplied later, or absent throughout. It also reports inferred state-change
-pulses, rules with selector observations, and active targets lacking actual
+supplied later, or absent throughout. It also reports fields with successive state samples that can be compared
+and fields where unequal samples inferred an actual change pulse, rules with selector observations, and active targets lacking actual
 snapshots. Selector dependencies and runtime-derived fields are outside static
 coverage. Presence does not establish that a recorded value was available or
 complete. Recorder gaps, capture exclusions, service ownership, and device
@@ -59,7 +59,7 @@ actual snapshots at 100 per step, combined updates at 5,000, and projected
 targets at 200. Rule files and each alerting policy are capped at 128 KiB,
 8,000 YAML tokens, and 24 levels of nesting. Rules are limited to 100 declarations
 and target entries before expansion and 100 expanded rules afterwards.
-YAML anchors and aliases, scene definitions and includes, Home Assistant scene
+YAML tags, unquoted timestamps, anchors and aliases, scene definitions and includes, Home Assistant scene
 rules, and rule templates are rejected. Selector rules require resolvable
 membership from the supplied selectors or semantic metadata. Treat policy and
 rule files as local configuration from trusted sources.
