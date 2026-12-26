@@ -14,6 +14,10 @@ PYTHONPATH=src:. python -m tools.semantic_roles compile \
 Preview prints resolved role membership and, with a previous export, a change audit.
 Compile prints ordinary Intentional YAML for review. Both commands validate the
 plan and verify the YAML with Intentional's rule loader and offline simulation.
+If a resolved member lacks a required capability, preview still prints membership
+and the available audit with a `blocking_error` and exits with status 1. Compile
+exits with status 1 and emits no YAML.
+
 The simulation checks occupied and dim, vacant, the lux boundary, unavailable
 daylight, and reactivation. The rule withdraws its contribution when the condition
 ceases to hold. The result is a standalone proposal. Review rule IDs and interactions
@@ -55,6 +59,7 @@ exclusive `below_lux` threshold, `brightness_pct`, and `color_temp_k`. Preview
 applies the same selectors to both exports. It associates a rename by stable
 identity and reports replacement when an entity ID is reused with a different
 known identity. A changed name and identity appears as an addition and removal.
-An identity added or lost under the same entity ID is flagged separately.
+The audit relies on trustworthy identity tokens. Reusing an old token for a new
+endpoint can conceal a replacement. An identity added or lost under the same entity ID is flagged separately.
 Preview also reports brightness and kelvin capability changes within role
 membership. Review the audit before compiling against a refreshed export.

@@ -100,3 +100,46 @@ def test_compile_fails_if_simulation_disagrees(monkeypatch, capsys):
     output = capsys.readouterr()
     assert output.out == ""
     assert "simulated desired state differs" in output.err
+
+
+@pytest.mark.parametrize(
+    ("original", "invalid"),
+    [
+        ("light.desk", "light._desk"),
+        ("binary_sensor.office_occupied", "binary_sensor._occupied"),
+        ("sensor.office_illuminance", "sensor.lux_"),
+    ],
+)
+def test_rejects_non_ha_entity_ids(original, invalid, tmp_path, capsys):
+    inventory = tmp_path / "inventory.json"
+    inventory.write_text((EXAMPLE / "inventory.json").read_text().replace(original, invalid))
+    plan = tmp_path / "plan.json"
+    plan.write_text((EXAMPLE / "plan.json").read_text().replace(original, invalid))
+    assert main(["compile", str(inventory), str(plan)]) == 1
+    output = capsys.readouterr()
+    assert output.out == ""
+    assert "invalid" in output.err
+
+
+def test_capability_loss_is_visible_in_blocked_preview(tmp_path, capsys):
+    previous = EXAMPLE / "inventory.json"
+    inventory = json.loads(previous.read_text())
+    del inventory["lights"][0]["kelvin"]
+    current = tmp_path / "inventory.json"
+    current.write_text(json.dumps(inventory))
+    plan = EXAMPLE / "plan.json"
+
+    assert main(["preview", str(current), str(plan), "--previous", str(previous)]) == 1
+    report = json.loads(capsys.readouterr().out)
+    assert report["roles"] == {"task_lighting": ["light.desk"]}
+    assert report["changes"] == {
+        "task_lighting": [
+            {"kind": "capabilities_changed", "entity": "light.desk", "fields": ["kelvin"]},
+        ]
+    }
+    assert "light.desk cannot satisfy" in report["blocking_error"]
+
+    assert main(["compile", str(current), str(plan)]) == 1
+    output = capsys.readouterr()
+    assert output.out == ""
+    assert "light.desk cannot satisfy" in output.err

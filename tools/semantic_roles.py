@@ -23,6 +23,10 @@ class InputError(ValueError):
     """Invalid or unsafe compiler input."""
 
 
+class CapabilityError(InputError):
+    """A resolved member cannot fulfill the situation."""
+
+
 def unique_object(pairs):
     result = {}
     for key, value in pairs:
@@ -72,14 +76,17 @@ def tokens(value, pattern, label):
 
 SLUG = r"[a-z0-9_]{1,100}"
 IDENTITY = r"[a-zA-Z0-9_.:-]{1,128}"
-LIGHT = r"light\." + SLUG
+ENTITY_OBJECT = r"[a-z0-9](?:[a-z0-9_]{0,98}[a-z0-9])?"
+LIGHT = r"light\." + ENTITY_OBJECT
+OCCUPANCY = r"binary_sensor\." + ENTITY_OBJECT
+DAYLIGHT = r"sensor\." + ENTITY_OBJECT
 
 
 def parse_inventory(data):
     fields(data, ("version", "lights", "occupancy", "daylight_lux"))
     integer(data["version"], 1, 1, "inventory version")
-    occupancy = tokens(data["occupancy"], r"binary_sensor\." + SLUG, "occupancy entity")
-    daylight = tokens(data["daylight_lux"], r"sensor\." + SLUG, "lux entity")
+    occupancy = tokens(data["occupancy"], OCCUPANCY, "occupancy entity")
+    daylight = tokens(data["daylight_lux"], DAYLIGHT, "lux entity")
     if not isinstance(data["lights"], list):
         raise InputError("lights must be a list")
     lights = {}
@@ -195,20 +202,23 @@ def compile_situation(situation, members, occupancy, daylight):
     role = token(situation["role"], SLUG, "situation role")
     if role not in members:
         raise InputError(f"unknown role {role}")
-    occupied = token(situation["occupancy"], r"binary_sensor\." + SLUG, "occupancy entity")
-    lux = token(situation["daylight_lux"], r"sensor\." + SLUG, "lux entity")
+    occupied = token(situation["occupancy"], OCCUPANCY, "occupancy entity")
+    lux = token(situation["daylight_lux"], DAYLIGHT, "lux entity")
     if occupied not in occupancy or lux not in daylight:
         raise InputError("situation sensors are missing from the inventory or have the wrong type")
     threshold = integer(situation["below_lux"], 1, 1_000_000, "lux threshold")
     brightness = integer(situation["brightness_pct"], 1, 100, "brightness percentage")
     kelvin = integer(situation["color_temp_k"], 1, 100000, "color temperature")
     targets = members[role]
+    incompatible = []
     for entity, light in targets.items():
         bounds = light.get("kelvin")
         if not light["brightness"] or bounds is None or not bounds[0] <= kelvin <= bounds[1]:
-            raise InputError(
-                f"{entity} cannot satisfy role {role} brightness and color temperature"
-            )
+            incompatible.append(entity)
+    if incompatible:
+        raise CapabilityError(
+            f"{', '.join(incompatible)} cannot satisfy role {role} brightness and color temperature"
+        )
     value = {"state": "on", "brightness_pct": brightness, "color_temp_k": kelvin}
     condition = f'{occupied}.state == "on" and {lux}.state < {threshold}'
     rules = [
@@ -266,11 +276,18 @@ def main(argv=None):
         plan = read_json(args.plan)
         fields(plan, ("roles", "situation"))
         members = resolve_roles(plan["roles"], lights)
-        compiled = compile_situation(plan["situation"], members, occupancy, daylight)
-        asyncio.run(verify(*compiled))
-        if args.command == "compile":
-            print(compiled[0], end="")
-            return 0
+        try:
+            compiled = compile_situation(plan["situation"], members, occupancy, daylight)
+        except CapabilityError as error:
+            if args.command == "compile":
+                raise
+            blocker = str(error)
+        else:
+            asyncio.run(verify(*compiled))
+            if args.command == "compile":
+                print(compiled[0], end="")
+                return 0
+            blocker = None
         report = {"roles": {name: list(entries) for name, entries in members.items()}}
         if args.previous is not None:
             old_lights, _, _ = parse_inventory(read_json(args.previous))
@@ -279,11 +296,13 @@ def main(argv=None):
                 name: membership_changes(previous[name], current)
                 for name, current in members.items()
             }
+        if blocker is not None:
+            report["blocking_error"] = blocker
         print(json.dumps(report, indent=2))
+        return int(blocker is not None)
     except (OSError, ValueError, RecursionError, RuleLoadError) as error:
         print(f"semantic roles: {error}", file=sys.stderr)
         return 1
-    return 0
 
 
 if __name__ == "__main__":
