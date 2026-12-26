@@ -1268,3 +1268,92 @@ def test_rejected_preview_keeps_draft_out_of_apply_step() -> None:
       return [panel._screen, panel._stage, panel._error, panel._busy];
     })()""")
     assert result == ["edit", "Draft", "Invalid target", False]
+
+
+def test_scenario_builder_posts_visual_inputs_using_the_simulation_schema() -> None:
+    result = _run_panel_js(r'''(async () => {
+      const panel = new IntentionalPanel();
+      panel._render = () => {};
+      panel._contents = "candidate";
+      panel._scenarioSteps = [
+        {...newScenarioStep(), states: [{entity: "binary_sensor.motion", value: "on"}]},
+        {...newScenarioStep(), advance: "1500", time: "07:30", reject: true,
+         states: [{entity: "sensor.temperature", value: "22.5", json: true}],
+         actual: [{entity: "light.one", value: "off", manual: true}]},
+      ];
+      panel._scenarioSelectors = [{domain: "light", area: "office", targets: "light.one"},
+                                 {label: "empty"}];
+      panel._api = async (method, path, body) => {
+        if (method !== "POST" || path !== "simulate") throw new Error("unexpected request");
+        return body;
+      };
+      await panel._simulate();
+      return panel._simulation;
+    })()''')
+    assert result == {
+        "contents": "candidate",
+        "timeline": [
+            {"states": {"binary_sensor.motion.state": "on"}},
+            {
+                "advance_ms": 1500,
+                "time_of_day": "07:30",
+                "reject_calls": True,
+                "states": {"sensor.temperature.state": 22.5},
+                "actual": {"light.one": {"state": "off", "user_id": "simulation-user"}},
+            },
+        ],
+        "selectors": [
+            {"selector": {"domain": "light", "area": "office"}, "targets": ["light.one"]},
+            {"selector": {"label": "empty"}, "targets": []},
+        ],
+    }
+
+
+def test_scenario_advanced_json_accepts_existing_arrays_and_request_options() -> None:
+    result = _run_panel_js(r'''(async () => {
+      const panel = new IntentionalPanel();
+      panel._render = () => {};
+      panel._contents = "draft";
+      panel._scenarioMode = "advanced";
+      panel._timelineText = JSON.stringify({
+        contents: "ignored", timeline: [{restart: true}],
+        semantic_metadata: [{entity_id: "sensor.one", area: "office"}],
+      });
+      panel._api = async (_method, _path, body) => body;
+      await panel._simulate();
+      return [parseSimulationJSON('[{"advance_ms":4}]'), panel._simulation];
+    })()''')
+    assert result == [
+        {"timeline": [{"advance_ms": 4}]},
+        {
+            "contents": "draft",
+            "timeline": [{"restart": True}],
+            "semantic_metadata": [{"entity_id": "sensor.one", "area": "office"}],
+        },
+    ]
+
+
+def test_scenario_results_show_before_after_override_and_failures() -> None:
+    rendered = _run_panel_js(r'''renderSimulationSummary({steps: [
+      {targets: [{target: "light.one", desired: {state: "on"}}]},
+      {now_ms: 500, targets: [{target: "light.one", desired: {state: "off"},
+        actual: {state: "off"}, manual_override: {}}],
+        calls: [{domain: "light", service: "turn_off", rejected: true}]}
+    ]})''')
+    second_step = rendered.split("Step 2 · 500 ms")[1]
+    assert "Desired before" in second_step and "Desired after" in second_step
+    assert second_step.index("&quot;on&quot;") < second_step.index("&quot;off&quot;")
+    assert "Manual override" in second_step
+    assert "Rejected call: light.turn_off" in second_step
+
+
+def test_scenario_displays_api_errors_in_builder() -> None:
+    rendered = _run_panel_js(r'''(async () => {
+      const panel = new IntentionalPanel(); panel._render = () => {};
+      panel._api = async () => { throw Object.assign(new Error("Bad request"), {
+        body: {errors: ["Missing selector <light>"]},
+      }); };
+      await panel._simulate();
+      return panel._renderSimulation();
+    })()''')
+    assert 'role="alert">Missing selector &lt;light&gt;' in rendered
