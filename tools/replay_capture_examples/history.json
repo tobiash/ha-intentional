@@ -1,0 +1,7 @@
+[
+  [
+    {"entity_id": "binary_sensor.hall_motion", "state": "off", "last_updated": "2026-01-15T17:59:00Z"},
+    {"entity_id": "binary_sensor.hall_motion", "state": "on", "last_updated": "2026-01-15T18:01:00Z"},
+    {"entity_id": "binary_sensor.hall_motion", "state": "off", "last_updated": "2026-01-15T18:03:00Z"}
+  ]
+]
