@@ -16,6 +16,11 @@ from intentional.rule_model import RuleLoadError
 from intentional.simulation import MAX_PROJECTED_TARGETS, simulate_timeline
 from intentional.yaml_loader import load_rules_from_string
 
+if __package__:
+    from .entity_ids import valid_entity_id
+else:
+    from entity_ids import valid_entity_id
+
 MAX_BYTES = 1_000_000
 
 
@@ -53,8 +58,12 @@ def fields(value, required, optional=()):
         raise InputError(f"expected fields {', '.join(required)} (optional: {', '.join(optional)})")
 
 
-def token(value, pattern, label):
-    if not isinstance(value, str) or not re.fullmatch(pattern, value):
+def token(value, pattern, label, *, domain=None):
+    if domain is None:
+        valid = isinstance(value, str) and re.fullmatch(pattern, value)
+    else:
+        valid = valid_entity_id(value, domains=(domain,), max_object_length=100, ascii_only=True)
+    if not valid:
         raise InputError(f"invalid {label}")
     return value
 
@@ -65,10 +74,10 @@ def integer(value, low, high, label):
     return value
 
 
-def tokens(value, pattern, label):
+def tokens(value, pattern, label, *, domain=None):
     if not isinstance(value, list):
         raise InputError(f"{label} must be a list")
-    entries = [token(item, pattern, label) for item in value]
+    entries = [token(item, pattern, label, domain=domain) for item in value]
     if len(entries) != len(set(entries)):
         raise InputError(f"duplicate {label}")
     return set(entries)
@@ -76,24 +85,20 @@ def tokens(value, pattern, label):
 
 SLUG = r"[a-z0-9_]{1,100}"
 IDENTITY = r"[a-zA-Z0-9_.:-]{1,128}"
-ENTITY_OBJECT = r"(?!.*__)[a-z0-9](?:[a-z0-9_]{0,98}[a-z0-9])?"
-LIGHT = r"light\." + ENTITY_OBJECT
-OCCUPANCY = r"binary_sensor\." + ENTITY_OBJECT
-DAYLIGHT = r"sensor\." + ENTITY_OBJECT
 
 
 def parse_inventory(data):
     fields(data, ("version", "lights", "occupancy", "daylight_lux"))
     integer(data["version"], 1, 1, "inventory version")
-    occupancy = tokens(data["occupancy"], OCCUPANCY, "occupancy entity")
-    daylight = tokens(data["daylight_lux"], DAYLIGHT, "lux entity")
+    occupancy = tokens(data["occupancy"], None, "occupancy entity", domain="binary_sensor")
+    daylight = tokens(data["daylight_lux"], None, "lux entity", domain="sensor")
     if not isinstance(data["lights"], list):
         raise InputError("lights must be a list")
     lights = {}
     identities = set()
     for light in data["lights"]:
         fields(light, ("entity_id", "area", "labels", "brightness"), ("identity", "kelvin"))
-        entity = token(light["entity_id"], LIGHT, "light entity")
+        entity = token(light["entity_id"], None, "light entity", domain="light")
         if entity in lights:
             raise InputError(f"duplicate light {entity}")
         if light["area"] is not None:
@@ -127,7 +132,9 @@ def resolve_roles(roles, lights, *, audit=False):
         area = token(role["area"], SLUG, "role area")
         labels = tokens(role.get("labels", []), SLUG, "role label")
         count = integer(role["count"], 1, MAX_PROJECTED_TARGETS, "role count")
-        exclusions = tokens(role.get("exclude_entities", []), LIGHT, "excluded light")
+        exclusions = tokens(
+            role.get("exclude_entities", []), None, "excluded light", domain="light"
+        )
         excluded_ids = tokens(role.get("exclude_identities", []), IDENTITY, "excluded identity")
         candidates = {
             entity: light
@@ -202,8 +209,8 @@ def compile_situation(situation, members, occupancy, daylight):
     role = token(situation["role"], SLUG, "situation role")
     if role not in members:
         raise InputError(f"unknown role {role}")
-    occupied = token(situation["occupancy"], OCCUPANCY, "occupancy entity")
-    lux = token(situation["daylight_lux"], DAYLIGHT, "lux entity")
+    occupied = token(situation["occupancy"], None, "occupancy entity", domain="binary_sensor")
+    lux = token(situation["daylight_lux"], None, "lux entity", domain="sensor")
     if occupied not in occupancy or lux not in daylight:
         raise InputError("situation sensors are missing from the inventory or have the wrong type")
     threshold = integer(situation["below_lux"], 1, 1_000_000, "lux threshold")

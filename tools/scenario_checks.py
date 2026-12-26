@@ -18,12 +18,15 @@ from intentional.simulation import simulate_timeline
 from intentional.when_parser import Comparison, EntityRef, LogicalOp, WhenSyntaxError, parse_when
 from intentional.yaml_loader import load_rules_from_string
 
+if __package__:
+    from .entity_ids import valid_entity_id
+else:
+    from entity_ids import valid_entity_id
+
 MAX_INPUT_BYTES = 64_000
 MAX_REPLAYED_STEPS = 5_000
 MAX_ADVANCE_MS = 86_400_000
 CLOCK_START = 1_000
-ENTITY = r"[a-z0-9_]+\.[a-z0-9_]+"
-STATE = ENTITY + r"\.state"
 MISSING = object()
 
 
@@ -78,13 +81,19 @@ def matches(actual, expected):
     return type(actual) is type(expected) and actual == expected
 
 
+def valid_state_key(key):
+    return (
+        isinstance(key, str)
+        and key.endswith(".state")
+        and valid_entity_id(key.removesuffix(".state"), ascii_only=True)
+    )
+
+
 def state_map(value):
     if (
         not isinstance(value, dict)
         or len(value) > 32
-        or any(
-            not re.fullmatch(STATE, key) or not known_scalar(item) for key, item in value.items()
-        )
+        or any(not valid_state_key(key) or not known_scalar(item) for key, item in value.items())
     ):
         raise CheckInputError("states must map up to 32 entity.state keys to known scalar values")
 
@@ -171,7 +180,7 @@ def load_model(path, initial):
         for expression in (rule.when, rule.hold_when, rule.hold_until_when):
             if expression:
                 for key in references(parse_when(expression)):
-                    if not re.fullmatch(STATE, key):
+                    if not valid_state_key(key):
                         raise CheckInputError("rule uses an unsupported observation")
                     if key not in initial:
                         raise CheckInputError("rule needs initial state for an observation")

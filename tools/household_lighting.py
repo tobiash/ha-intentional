@@ -15,11 +15,15 @@ from intentional.engine import Engine
 from intentional.rule_model import RuleLoadError
 from intentional.simulation import simulate_timeline
 from intentional.yaml_loader import load_rules_from_string
-from tools.scenario_checks import CheckInputError, fields, integer, read_json
+
+if __package__:
+    from .entity_ids import valid_entity_id
+    from .scenario_checks import CheckInputError, fields, integer, read_json
+else:
+    from entity_ids import valid_entity_id
+    from scenario_checks import CheckInputError, fields, integer, read_json
 
 NAME = r"[a-z][a-z0-9_]{0,47}"
-# Match Home Assistant core's object ID grammar without importing HA.
-OBJECT_ID = r"[\da-z]+(?:_[\da-z]+)*"
 
 
 def identifier(value, pattern, label):
@@ -59,8 +63,13 @@ def entries(value, maximum):
     return sorted(value.items())
 
 
-def helper(value, pattern, state, gates):
-    identifier(value, pattern, "helper entity")
+def entity(value, domain, label):
+    if not valid_entity_id(value, domains=(domain,)):
+        raise CheckInputError(f"invalid {label}")
+
+
+def helper(value, domain, state, gates):
+    entity(value, domain, "helper entity")
     if value in gates:
         raise CheckInputError("helpers must be distinct")
     gates[value] = state
@@ -73,15 +82,14 @@ def context_gates(context):
     if context["activity"] in {"unknown", "unavailable"}:
         raise CheckInputError("activity must be known")
     gates = {}
-    boolean_helper = r"input_boolean\." + OBJECT_ID
-    helper(context["occupied"], boolean_helper, "on", gates)
-    helper(context["activity_helper"], r"input_select\." + OBJECT_ID, context["activity"], gates)
+    helper(context["occupied"], "input_boolean", "on", gates)
+    helper(context["activity_helper"], "input_select", context["activity"], gates)
     for mode in ("sleep", "guest"):
         spec = context[mode]
         fields(spec, ("helper", "active"))
         if type(spec["active"]) is not bool:
             raise CheckInputError("sleep and guest active flags must be booleans")
-        helper(spec["helper"], boolean_helper, "on" if spec["active"] else "off", gates)
+        helper(spec["helper"], "input_boolean", "on" if spec["active"] else "off", gates)
     return gates
 
 
@@ -105,7 +113,7 @@ def override_spec(spec, now, zones):
     identifier(spec["zone"], NAME, "override zone")
     if spec["zone"] not in zones:
         raise CheckInputError("override zone must be supplied")
-    identifier(spec["timer"], r"timer\." + OBJECT_ID, "override timer")
+    entity(spec["timer"], "timer", "override timer")
     percent(spec["brightness"])
     return spec, timestamp(spec["expires"]) > now
 
@@ -116,7 +124,7 @@ def zone_preferences(zone, preferences, context, used):
     if not isinstance(lights, list) or not 1 <= len(lights) <= 16:
         raise CheckInputError("each zone requires 1 to 16 lights")
     for light in lights:
-        identifier(light, r"light\." + OBJECT_ID, "light entity")
+        entity(light, "light", "light entity")
         if light in used:
             raise CheckInputError("each light must occur in only one zone")
         used.add(light)
