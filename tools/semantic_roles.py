@@ -76,7 +76,7 @@ def tokens(value, pattern, label):
 
 SLUG = r"[a-z0-9_]{1,100}"
 IDENTITY = r"[a-zA-Z0-9_.:-]{1,128}"
-ENTITY_OBJECT = r"[a-z0-9](?:[a-z0-9_]{0,98}[a-z0-9])?"
+ENTITY_OBJECT = r"(?!.*__)[a-z0-9](?:[a-z0-9_]{0,98}[a-z0-9])?"
 LIGHT = r"light\." + ENTITY_OBJECT
 OCCUPANCY = r"binary_sensor\." + ENTITY_OBJECT
 DAYLIGHT = r"sensor\." + ENTITY_OBJECT

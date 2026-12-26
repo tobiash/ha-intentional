@@ -106,6 +106,9 @@ def test_compile_fails_if_simulation_disagrees(monkeypatch, capsys):
     ("original", "invalid"),
     [
         ("light.desk", "light._desk"),
+        ("light.desk", "light.a__a"),
+        ("binary_sensor.office_occupied", "binary_sensor.a__a"),
+        ("sensor.office_illuminance", "sensor.a__a"),
         ("binary_sensor.office_occupied", "binary_sensor._occupied"),
         ("sensor.office_illuminance", "sensor.lux_"),
     ],
