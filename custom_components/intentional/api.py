@@ -76,7 +76,6 @@ from functools import partial
 from typing import Any
 
 from aiohttp import web
-from homeassistant.auth.permissions.const import POLICY_READ
 from homeassistant.components.http import HomeAssistantView, require_admin
 from homeassistant.core import HomeAssistant, valid_entity_id
 from homeassistant.helpers import entity_registry as er
@@ -1245,12 +1244,10 @@ class IntentionalPreviewView(HomeAssistantView):
         try:
             engine, error = _preview_engine(
                 hass, data, memberships=memberships,
-                can_read=lambda entity_id: request["hass_user"].permissions.check_entity(
-                    entity_id, POLICY_READ
-                ),
+                is_admin=lambda: request["hass_user"].is_admin,
             )
         except PermissionError:
-            return _error("Selector preview requires access to all matching entities", "forbidden", 403)
+            return _error("Selector horizon preview requires administrator access", "forbidden", 403)
         except (TypeError, ValueError) as err:
             return _error(str(err), "bad_request", 400)
         if error is not None:
@@ -2594,7 +2591,7 @@ async def _rule_document_response(hass: HomeAssistant, store: StorageRuleStore) 
 
 def _seed_preview_selectors(
     hass: HomeAssistant, engine: Engine, memberships: list[dict[str, Any]],
-    can_read: Callable[[str], bool],
+    is_admin: Callable[[], bool],
 ) -> None:
     """Freeze registry membership before evaluating any preview horizon."""
     filters = ("domain", "area", "label", "device", "entity", "purpose")
@@ -2608,6 +2605,8 @@ def _seed_preview_selectors(
             *(group.selector for group in rule.hold_observation_groups),
             *(group.selector for group in rule.hold_until_observation_groups),
         ):
+            if not selectors and not is_admin():
+                raise PermissionError
             key = tuple(getattr(selector, field, None) for field in filters)
             selectors[key] = selector
             common_exclusions.setdefault(key, set(selector.exclude)).intersection_update(selector.exclude)
@@ -2629,8 +2628,6 @@ def _seed_preview_selectors(
             "targets": targets,
         })
         entities.update(target for target in targets if target not in common_exclusions[key])
-    if any(not can_read(entity_id) for entity_id in entities):
-        raise PermissionError
     engine.set_selector_resolver(_simulation_selector_resolver(engine, memberships))
     for entity_id in sorted(entities):
         if (state := hass.states.get(entity_id)) is not None:
@@ -2639,7 +2636,7 @@ def _seed_preview_selectors(
 
 def _preview_engine(
     hass: HomeAssistant, data: dict[str, Any], *, memberships: list[dict[str, Any]] | None,
-    can_read: Callable[[str], bool],
+    is_admin: Callable[[], bool],
 ) -> tuple[Any | None, web.Response | None]:
     contents = data.get("contents")
     state_overrides = data.get("state_overrides", {})
@@ -2659,7 +2656,7 @@ def _preview_engine(
                     engine.update_state(entity_id, value, field=field)
         engine.load_rules(rules)
         if memberships is not None:
-            _seed_preview_selectors(hass, engine, memberships, can_read)
+            _seed_preview_selectors(hass, engine, memberships, is_admin)
         for key, value in state_overrides.items():
             if not isinstance(key, str) or "." not in key:
                 continue
@@ -2682,7 +2679,7 @@ def _preview_engine(
                 if isinstance(key, str) and "." in key:
                     entity_id, _sep, field = key.rpartition(".")
                     engine.update_state(entity_id, value, field=field)
-            _seed_preview_selectors(hass, engine, memberships, can_read)
+            _seed_preview_selectors(hass, engine, memberships, is_admin)
             engine.import_lifecycle_records(source.export_lifecycle_records())
             engine.evaluate_all()
     return engine, None

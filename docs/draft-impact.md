@@ -26,7 +26,7 @@ Horizon preview resolves selectors against current Home Assistant registry and
 state metadata. One membership snapshot is used for the initial projection and
 every horizon, including selectors with no current matches. Future membership
 changes are outside that projection. Bounds apply before evaluation to 200
-distinct filter sets and 200 combined matches before exclusions. A caller needs
-read access to the matching entities used by the draft. Preview errors keep Apply
-disabled. Standalone simulation still requires explicit selector memberships or
-supported semantic metadata.
+distinct filter sets and 200 combined matches before exclusions. Registry-backed
+selector horizon preview requires a Home Assistant administrator. Preview errors
+keep Apply disabled. Standalone simulation still requires explicit selector
+memberships or supported semantic metadata.

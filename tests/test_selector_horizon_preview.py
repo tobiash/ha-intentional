@@ -2,6 +2,7 @@
 
 import json
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -49,18 +50,14 @@ def setup_preview(monkeypatch):
         states=SimpleNamespace(get=states.get, async_all=lambda: states.values()),
     )
 
-    def request(*, denied=None, **payload):
+    def request(**payload):
         class Request(dict):
             app = {"hass": hass}
 
             async def json(self):
                 return payload
 
-        user = SimpleNamespace(
-            is_admin=denied is None,
-            permissions=SimpleNamespace(check_entity=lambda entity_id, _: entity_id != denied),
-        )
-        return Request(hass_user=user)
+        return Request(hass_user=SimpleNamespace(is_admin=True))
 
     return api, engine, entries, states, request
 
@@ -104,11 +101,44 @@ async def test_unchanged_selector_review_uses_current_membership(setup_preview):
     assert "Selectors use current membership at every horizon." in result[2]
     assert 'data-action="save" disabled' not in result[2]
 
-    response = await api.IntentionalPreviewView().post(
-        request(contents=CONTENTS, horizons_ms=[0], denied="light.desk")
-    )
-    assert response.status == 403
-    assert "light.desk" not in response.text
+@pytest.mark.asyncio
+async def test_http_selector_authorization_precedes_registry_resolution(setup_preview, monkeypatch):
+    from aiohttp import web
+    from aiohttp.test_utils import make_mocked_request
+
+    api, _, _, _, request = setup_preview
+
+    def unexpected_registry_lookup(_hass):
+        pytest.fail("Unauthorized preview inspected selector membership")
+
+    monkeypatch.setattr(api, "ha_selector_planner", unexpected_registry_lookup)
+
+    app = web.Application()
+    app["hass"] = request().app["hass"]
+    view = api.IntentionalPreviewView()
+
+    async def post(payload):
+        http_request = make_mocked_request("POST", view.url, app=app)
+        http_request["hass_user"] = SimpleNamespace(is_admin=False)
+        http_request.json = AsyncMock(return_value=payload)
+        return await view.post(http_request)
+
+    ordinary = """- id: desk
+  while: {binary_sensor.ready: 'on'}
+  intent: {light.desk: {brightness_pct: 60}}
+"""
+
+    for payload in ({"contents": CONTENTS}, {}):
+        response = await post({**payload, "horizons_ms": [0]})
+        assert response.status == 403
+        assert json.loads(response.body) == {
+            "error": "Selector horizon preview requires administrator access",
+            "code": "forbidden",
+        }
+    for payload in ({"contents": ordinary, "horizons_ms": [0]}, {"contents": CONTENTS}):
+        response = await post(payload)
+        assert response.status == 200
+        assert json.loads(response.body)["valid"] is True
 
 
 @pytest.mark.asyncio
