@@ -12,8 +12,12 @@ PYTHONPATH=src python tools/scenario_checks.py examples/scenario-checks/camera-u
 The example requires the desired state of a synthetic camera switch to be
 `"off"` when the home is occupied. It also checks that the target declares
 shadow dispatch. The unsafe rules produce a violation after one action.
-The JSON report includes the invariant ID, observed value, elapsed time,
-and the complete simulator `timeline` through the failing checkpoint.
+The JSON report includes elapsed time, the 1-based position of the failing
+invariant, and the 1-based `action_numbers` that led to it. Replay with the same
+check specification in its original order. The checker rebuilds the simulator
+timeline from the initial state and those actions. Reports omit raw input
+values, including sensor data and assertion values. Parser and engine errors
+use a generic message when their details could quote input.
 
 Try the expiration check with `expiration.yaml` and `expiration.json` in the
 same directory. The request starts on and stays on, the initial evaluation
@@ -53,7 +57,7 @@ when a restart follows expiration with the request still on.
 For `A` actions and depth `D`, the checker considers
 `1 + A + … + A^D` timelines. It reruns each from a fresh engine with a fixed
 initial clock, charging every simulated checkpoint against a 5,000-step
-budget, including replayed prefixes. Rules and specifications are capped at 64,000 bytes each, replay reports at 4 MB,
+budget, including replayed prefixes. Input files are capped at 64,000 bytes each,
 16 actions and invariants each, depth 8, 32 initial state keys, and 32
 expanded rules and explicit target policies each. An action can advance at
 most one day.
@@ -62,7 +66,8 @@ Results apply at evaluation checkpoints under the supplied sensor values and
 action choices. Desired state and declared policy are simulator observations.
 Physical camera behavior, live dispatch, and states between checkpoints are
 outside this model. Supported rules use direct targets and known
-`entity.state` inputs. Templates, YAML aliases, selectors, edge observations,
+`entity.state` inputs. Templates, YAML anchors, aliases and merges, rule inheritance, scene includes,
+selectors, edge observations,
 wall-clock expressions, dynamic timers, effects, alerts, scenes, animations,
 and value generators are unsupported. Unknown and unavailable sensor values
 are rejected. An equality assertion with missing desired data is inconclusive,
