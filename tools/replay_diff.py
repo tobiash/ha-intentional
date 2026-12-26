@@ -274,8 +274,8 @@ def static_dependencies(engine: Engine) -> tuple[set[str], int]:
 
 def coverage(engine: Engine, timeline: list[dict[str, Any]], targets: set[str]) -> dict[str, Any]:
     required, selector_rules = static_dependencies(engine)
-    initial = set(timeline[0].get("states", {}))
-    observed = {key for step in timeline for key in step.get("states", {})}
+    initial = set(timeline[0].get("states", {})) - {CLOCK_FIELD}
+    observed = {key for step in timeline for key in step.get("states", {})} - {CLOCK_FIELD}
     actual = {key for step in timeline for key in step.get("actual", {})}
     if timeline[0].get("time_of_day") is not None:
         initial.add(CLOCK_FIELD)

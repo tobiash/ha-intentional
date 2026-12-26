@@ -253,11 +253,19 @@ def test_clock_adjusted_hold_coverage_agrees_with_capture_plan(tmp_path):
     assert clockless["coverage"]["candidate"]["static_fields_never_recorded"] == []
     assert clockless["differences"] == []
 
-    for step in timeline:
-        step["time_of_day"] = "23:00"
+    for step in timeline[:2]:
+        step["states"]["__time__.time_of_day"] = "23:00"
+    capture.write_text(json.dumps({"timeline": timeline}))
+    misplaced = output("replay_diff", capture, rules, daytime, "--format", "json")
+    assert misplaced["coverage"] == clockless["coverage"]
+    assert misplaced["differences"] == []
+
+    # Supply the first real clock sample as the observation falls.
+    timeline[1]["time_of_day"] = "23:00"
     capture.write_text(json.dumps({"timeline": timeline}))
     timed = output("replay_diff", capture, rules, daytime, "--format", "json")
-    assert timed["coverage"]["baseline"]["static_fields_recorded_at_first_step"] == 2
+    assert timed["coverage"]["baseline"]["static_fields_recorded_at_first_step"] == 1
+    assert timed["coverage"]["baseline"]["static_fields_recorded_later_only"] == 1
     assert timed["coverage"]["baseline"]["static_fields_never_recorded"] == []
     assert [step["at"]["elapsed_ms"] for step in timed["differences"]] == [31_000, 36_000]
     assert [step["desired_field_withdrawals"][0]["side"] for step in timed["differences"]] == [
