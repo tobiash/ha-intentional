@@ -1,0 +1,17 @@
+{
+  "timeline": [
+    {
+      "time_of_day": "19:00",
+      "states": {"binary_sensor.hall_motion.state": "off"},
+      "actual": {"light.hall": {"state": "off"}}
+    },
+    {
+      "advance_ms": 1000,
+      "states": {"binary_sensor.hall_motion.state": "on"}
+    },
+    {
+      "advance_ms": 2000,
+      "states": {"binary_sensor.hall_motion.state": "off"}
+    }
+  ]
+}
