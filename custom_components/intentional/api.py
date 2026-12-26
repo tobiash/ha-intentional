@@ -130,6 +130,7 @@ from .ha_migration import MAX_SOURCE_BYTES, convert_automation, source_fingerpri
 
 MAX_MIGRATION_AUTOMATIONS = 500
 from .lifecycle_writer import LifecycleWriter, lifecycle_writer_key  # noqa: TID252
+from .quick_adjust import adjustment_fields, scoped_presentation
 from .room_controls import area_for_target, room_controls_for_engine  # noqa: TID252
 from .rule_files import (  # noqa: TID252
     _delete_rule_file,
@@ -1270,8 +1271,6 @@ class IntentionalPresentationView(HomeAssistantView):
     requires_auth = True
 
     async def get(self, request: web.Request) -> web.Response:
-        from ._engine.dashboard_presentation import dashboard_presentation
-
         hass = request.app["hass"]
         engine = _engine_for(hass)
         if engine is None:
@@ -1281,14 +1280,10 @@ class IntentionalPresentationView(HomeAssistantView):
         ):
             return _error("Expected nonempty area, domain, or group filters", "invalid_scope", 400)
 
-        def target_area(target: str) -> str | None:
-            result = area_for_target(hass, target)
-            return result.id if result else None
-
-        result = dashboard_presentation(
-            engine, area=request.query.get("area"), domain=request.query.get("domain"),
-            group=request.query.get("group"), area_for_target=target_area,
-            actual_for_target=hass.states.get, reconciliation=_reconciliation_for(hass),
+        result = scoped_presentation(
+            hass, engine, {key: request.query[key] for key in ("area", "domain", "group") if key in request.query},
+            _reconciliation_for(hass),
+            area_resolver=area_for_target,
         )
         result["runtime_status"] = _runtime_health(hass)["status"]
         result["generated_at"] = datetime.now(UTC).isoformat()
@@ -1308,6 +1303,12 @@ class IntentionalPresentationView(HomeAssistantView):
             target["name"] = state.attributes.get("friendly_name", target["target"]) if state else target["target"]
             area_info = area_for_target(hass, target["target"])
             target["area"] = {"id": area_info.id, "name": area_info.name} if area_info else None
+        if result["capabilities"]["configure"] and hass.services.has_service(DOMAIN, "fire"):
+            scoped_targets = {target for row in result["rules"] for target in row["scope"]["targets"]}
+            result["capabilities"]["quick_adjust"] = {
+                target: fields for target in sorted(scoped_targets)
+                if (fields := adjustment_fields(engine, hass.states.get(target)))
+            }
         return web.json_response(result)
 
 

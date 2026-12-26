@@ -86,6 +86,7 @@ from .diagnostics import (
 )
 from .lifecycle_writer import LifecycleWriter, lifecycle_writer_key
 from .publication import EntityPublication, publication_key
+from .quick_adjust import require_adjustment_admin, validate_adjustment
 from .rule_mutation import RuleMutationCoordinator, mutation_coordinator_key
 from .rule_store import StorageRuleStore, rule_store_key
 from .runtime_context import IntentionalContextTracker, new_intentional_context
@@ -206,6 +207,10 @@ FRONTEND_STATIC_REGISTERED = "frontend_static_registered"
 FIRE_SERVICE_SCHEMA = vol.Schema(
     {
         vol.Required(ATTR_TARGET): cv.entity_id,
+        vol.Optional("dashboard_scope"): vol.Schema({
+            vol.Optional(key): vol.All(str, vol.Match(r".*\S"))
+            for key in ("area", "domain", "group")
+        }),
         vol.Optional("resume"): vol.In(["timed", "until_vacant", "until_resumed", "activation"]),
         vol.Optional("hold", default=False): cv.boolean,
         vol.Optional("state"): cv.string,
@@ -1404,9 +1409,14 @@ async def _register_services(
         set_dict = manual_set_from_service_data(dict(call.data))
         ttl_seconds = call.data.get("ttl", MANUAL_OVERRIDE_TTL_SECONDS)
         ttl_ms = ttl_seconds * 1000
+        scoped = "dashboard_scope" in call.data
+        if scoped:
+            await require_adjustment_admin(hass, call)
 
         async with runtime.mutation_lock:
             require_loaded()
+            if scoped:
+                validate_adjustment(hass, engine, runtime, call.data, set_dict)
             _apply_membership_change(
                 hass,
                 engine,
