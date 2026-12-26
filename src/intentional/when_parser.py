@@ -127,6 +127,9 @@ class WhenSyntaxError(Exception):
 
 _TOKEN_SPEC = [
     ("WHITESPACE", r"\s+"),
+    # A dotted component can be an HA object ID, including leading digits
+    # and names that would otherwise be keywords.
+    ("DOTTED_IDENT", r"(?<=\.)[a-zA-Z_\d]+"),
     ("AND", r"\band\b"),
     ("OR", r"\bor\b"),
     ("NOT", r"\bnot\b"),
@@ -160,6 +163,8 @@ def _tokenize(text: str) -> list[tuple[str, str, int]]:
         if not m:
             break
         kind = m.lastgroup or "UNKNOWN"
+        if kind == "DOTTED_IDENT":
+            kind = "IDENT"
         value = m.group()
         position = m.start()
         if kind != "WHITESPACE":
