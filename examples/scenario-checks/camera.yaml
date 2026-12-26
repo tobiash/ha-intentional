@@ -1,0 +1,16 @@
+targets:
+  switch.indoor_camera:
+    dispatch: shadow
+rules:
+  - id: camera-at-home
+    when: binary_sensor.home_occupied == "on"
+    emit:
+      target: switch.indoor_camera
+      set: {state: "off"}
+    authority: user
+  - id: camera-when-away
+    when: binary_sensor.home_occupied == "off"
+    emit:
+      target: switch.indoor_camera
+      set: {state: "on"}
+    authority: automation

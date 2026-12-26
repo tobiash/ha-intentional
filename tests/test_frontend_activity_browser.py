@@ -107,3 +107,50 @@ def test_latest_filter_wins_and_capped_results_are_disclosed(page, devices):
     assert page.get_by_text("light.old", exact=True).count() == 0
     assert page.get_by_role("listitem").count() == 500
     assert page.locator(".activity").evaluate("node => node.scrollWidth <= node.clientWidth")
+
+
+def test_navigation_between_activity_and_rule_inspection(page, devices):
+    page.evaluate("""() => {
+      const original = api;
+      window.inspectionRequests = [];
+      window.api = (method, path, body) => {
+        if (path !== 'validate') return original(method, path, body);
+        inspectionRequests.push(body);
+        return {inspection: [{id: 'occupied', rule_id: 'occupied', enabled: true,
+          target: 'light.desk', inputs: ['binary_sensor.motion'], modifiers: []}]};
+      };
+    }""")
+    activity_entry = page.get_by_role("button", name="All device activity")
+    activity_entry.press("Enter")
+    page.get_by_text("Manual override captured", exact=True).wait_for()
+    assert page.get_by_role("heading", name="Device activity").evaluate(
+        "node => node === node.getRootNode().activeElement"
+    )
+    page.get_by_role("button", name="Back to devices").press("Enter")
+    assert activity_entry.evaluate("node => node === node.getRootNode().activeElement")
+
+    page.get_by_role("button", name="All rules").press("Enter")
+    devices_entry = page.get_by_role("button", name="Browse devices")
+    assert devices_entry.evaluate("node => node === node.getRootNode().activeElement")
+    assert page.get_by_text("Manual override captured").count() == 0
+    assert page.evaluate("inspectionRequests") == []
+
+    inspector_entry = page.get_by_role("button", name="Inspect rules")
+    inspector_entry.press("Enter")
+    page.get_by_text("binary_sensor.motion → occupied → light.desk", exact=False).wait_for()
+    assert page.get_by_role("heading", name="Rule inspection").evaluate(
+        "node => node === node.getRootNode().activeElement"
+    )
+    assert activity_entry.count() == 0
+    assert page.evaluate("inspectionRequests[0].inspection === true")
+    page.get_by_role("button", name="All rules").press("Enter")
+    assert inspector_entry.evaluate("node => node === node.getRootNode().activeElement")
+
+    devices_entry.press("Enter")
+    page.get_by_role("heading", name="Devices", exact=True).wait_for()
+    assert page.evaluate("activityRequests.length") == 1
+    assert page.evaluate("inspectionRequests.length") == 1
+    assert page.get_by_text("Manual override captured").count() == 0
+    activity_entry.press("Enter")
+    page.get_by_text("Manual override captured", exact=True).wait_for()
+    assert page.evaluate("activityRequests.length") == 2

@@ -1270,7 +1270,7 @@ class IntentionalPanel extends HTMLElement {
     return `<section class="overview">
       <div class="ledger-head ${this._worldError || attention || unconfirmed || degraded ? "needs-attention" : !this._world ? "loading" : ""}" role="status"><h2>${escapeHtml(title)}</h2>${detail ? `<p>${escapeHtml(detail)}</p>` : ""}${this._worldError ? `<p>${escapeHtml(this._worldError)}</p><button class="secondary" data-action="refresh-world">Retry live status</button>` : ""}${this._worldUpdatedAt && this._world && this._worldError ? `<small>Last checked ${escapeHtml(new Date(this._worldUpdatedAt).toLocaleTimeString())}</small>` : ""}</div>
       ${!this._world && !this._worldError ? `<div class="loading-placeholder" aria-hidden="true">Loading live status…</div>` : ""}
-      <div class="actions device-entry"><button class="secondary" data-action="show-devices" ${this._documentLoading ? "disabled" : ""}>Browse devices</button></div>
+      <div class="actions device-entry"><button class="secondary" data-action="show-devices" ${this._documentLoading ? "disabled" : ""}>Browse devices</button> <button class="secondary" data-action="inspect-rules" ${!this._document || this._documentLoading ? "disabled" : ""}>Inspect rules</button></div>
       <div class="ledger">${this._renderRules(rules)}</div>
       <details class="create" data-key="create"><summary>Create or import</summary><div class="actions"><button data-action="new-rule">Create Rule</button><button class="secondary" data-action="show-document">Import or edit document YAML</button><button class="secondary" data-action="migration-discover">Migrate HA automation</button></div>${this._renderMigration()}</details>
     </section>`;
@@ -1334,7 +1334,7 @@ class IntentionalPanel extends HTMLElement {
     const { target, hours, appliedTarget, appliedHours, snapshot, loading, error } = this._activity;
     return `<section class="overview device-explorer activity">
       <button class="secondary" data-action="close-activity">Back to devices</button>
-      <h1>Device activity</h1>
+      <h1 id="device-activity-title" tabindex="-1">Device activity</h1>
       <form class="activity-filters">
         <label>Target entity ID
           <input name="target" placeholder="All devices" maxlength="255"
@@ -1354,6 +1354,61 @@ class IntentionalPanel extends HTMLElement {
         ${snapshot.events.length >= ACTIVITY_LIMIT ? `<p>Showing the newest ${ACTIVITY_LIMIT} matches. Older matches may be omitted. Narrow the time range or target.</p>` : ""}
         ${snapshot.events.length ? `<ol class="activity-events">${snapshot.events.map(renderActivityEvent).join("")}</ol>`
           : "<p>No recorded activity matches these filters.</p>"}` : ""}
+    </section>`;
+  }
+
+  async _inspectRules() {
+    const document = this._document;
+    const request = {};
+    this._inspectionRequest = request;
+    this._inspection = null;
+    this._inspectionError = "";
+    this._render();
+    try {
+      const result = await this._api("POST", "validate", { contents: document.contents, inspection: true });
+      if (this._inspectionRequest !== request || document !== this._document) return;
+      if (!Array.isArray(result.inspection)) throw new Error("Inspection data unavailable.");
+      this._inspection = result;
+    } catch (error) {
+      if (this._inspectionRequest !== request || document !== this._document) return;
+      this._inspectionError = error.body?.errors?.map(item => item.message || item).join(" ") || error.message;
+    }
+    if (!this._detached && this._screen === "inspection") this._render();
+  }
+
+  _renderInspection() {
+    const result = this._inspection;
+    const worldGeneration = this._world?.rule_generation;
+    const generationMatches = Boolean(worldGeneration && worldGeneration === this._document?.generation);
+    const liveWorld = generationMatches && !this._worldError ? this._world : null;
+    const rows = result ? inspectionRows(result, liveWorld, this._hass?.states) : [];
+    const query = this._inspectionSearch.trim().toLowerCase();
+    const matches = rows.filter(row => (
+      (this._inspectionFilter === "all" || row.type === this._inspectionFilter)
+      && row.text.toLowerCase().includes(query)
+    ));
+    const options = [["all", "All"], ["dependencies", "Dependencies"], ["observed", "Observed"],
+      ["possible", "Possible"], ["definite", "Definite"], ["modifiers", "Modifiers"],
+      ["references", "References"], ["advisory", "Other warnings"]];
+
+    return `<section class="overview rule-inspection">
+      <button class="secondary" data-action="inspection-back">All rules</button>
+      <h2 id="rule-inspection-title" tabindex="-1">Rule inspection</h2>
+      <div class="actions">
+        <label for="inspection-search">Search rules or entities</label>
+        <input type="search" id="inspection-search" value="${escapeHtml(this._inspectionSearch)}">
+        <label for="inspection-filter">Show</label>
+        <select id="inspection-filter">${options.map(([value, name]) =>
+          `<option value="${value}" ${this._inspectionFilter === value ? "selected" : ""}>${name}</option>`).join("")}</select>
+      </div>
+      ${liveWorld ? "" : worldGeneration && !generationMatches
+        ? '<p role="status">Rule document and live snapshot differ. Reload the panel to update inspection.</p>'
+        : '<p role="status">Live evidence unavailable or stale.</p>'}
+      ${this._inspectionError ? `<p role="alert">${escapeHtml(this._inspectionError)}</p><button class="secondary" data-action="inspection-retry">Retry inspection</button>` :
+        result ? `<p role="status">${matches.length} matching entries</p>
+          ${matches.length ? `<ul>${matches.map(row =>
+            `<li><strong>${escapeHtml(row.label)}</strong> · ${escapeHtml(row.text)}</li>`).join("")}</ul>` : ""}` :
+        '<p role="status">Checking published rules…</p>'}
     </section>`;
   }
 
@@ -2285,6 +2340,7 @@ class IntentionalPanel extends HTMLElement {
     if (this._workspace === "alert") return this._renderAlertWorkspace();
     if (this._workspace === "policy") return this._renderPolicyWorkspace();
     if (this._screen === "overview") return this._renderOverview();
+    if (this._screen === "inspection") return this._renderInspection();
     if (this._screen === "devices") return this._renderDevices();
     if (this._screen === "detail") return this._renderRuleDetail();
     if (this._screen === "review") return this._renderReview();
@@ -2309,14 +2365,14 @@ class IntentionalPanel extends HTMLElement {
               ${[["intent", "Rules"], ["alert", "Alerts"], ["policy", "Alert policy"]].map(([key, label]) => `<button data-action="switch-workspace" data-workspace="${key}" ${this._workspace === key ? 'class="selected" aria-current="page"' : ""}>${label}</button>`).join("")}
             </nav>`}
           <div class="sr-status" aria-live="polite">${escapeHtml(this._workspace === "policy" ? this._policyStage : this._stage)}${this._busy || this._alertsBusy || this._policyBusy ? ", loading" : ""}</div>${this._workspace === "intent" && this._error ? `<div class="banner" role="alert">${escapeHtml(this._error)}</div>` : ""}
-          ${this._workspace === "intent" && this._dirty && ["overview", "detail", "devices"].includes(this._screen) ? `<div class="draft-notice">Unsaved changes <button class="secondary" data-action="continue-draft">Continue editing</button></div>` : ""}
+          ${this._workspace === "intent" && this._dirty && ["overview", "detail", "devices", "inspection"].includes(this._screen) ? `<div class="draft-notice">Unsaved changes <button class="secondary" data-action="continue-draft">Continue editing</button></div>` : ""}
           </div>
           ${this._renderWorkspace(preserveEditor)}
           ${this._workspace === "intent" && this._screen === "overview" ? `<details class="about" data-key="about"><summary>Panel information</summary><p>${escapeHtml(version)} · generation ${escapeHtml(generation)}</p></details>` : ""}
        </main>
     `;
     // A background world refresh often changes only counters that are not on this screen.
-    const readOnly = this._workspace === "intent" && ["overview", "detail", "devices"].includes(this._screen);
+    const readOnly = this._workspace === "intent" && ["overview", "detail", "devices", "inspection"].includes(this._screen);
     if (readOnly && sameView && this._lastReadOnlyHtml === html) return;
     this._lastReadOnlyHtml = readOnly ? html : null;
     const viewState = sameView ? captureViewState(this.shadowRoot) : null;
@@ -2362,6 +2418,8 @@ class IntentionalPanel extends HTMLElement {
       event.preventDefault();
       void this._loadActivity(activityFilters.elements.target.value, activityFilters.elements.hours.value);
     });
+    listen(this.shadowRoot.querySelector("#inspection-search"), "input", event => { this._inspectionSearch = event.target.value; this._render(); });
+    listen(this.shadowRoot.querySelector("#inspection-filter"), "change", event => { this._inspectionFilter = event.target.value; this._render(); });
     listen(this.shadowRoot.querySelector("#device-search"), "input", event => { this._deviceSearch = event.target.value; this._render(); });
     listen(this.shadowRoot.querySelector('[data-rule-search]'), "input", event => { this._ruleSearch = event.target.value; this._render(); });
     listen(this.shadowRoot.querySelector('[data-rule-phase]'), "change", event => { this._rulePhaseFilter = event.target.value; this._render(); });
@@ -2634,6 +2692,26 @@ class IntentionalPanel extends HTMLElement {
         .find(node => (node.dataset.target || "") === target);
       if (entry?.closest("details")) entry.closest("details").open = true;
       entry?.focus();
+      return;
+    }
+    if (action === "inspect-rules" && this._document) {
+      this._inspectionReturn = this._captureDeviceNavigation(button);
+      this._inspectionSearch = "";
+      this._inspectionFilter = "all";
+      this._screen = "inspection";
+      void this._inspectRules();
+      return;
+    }
+    if (action === "inspection-retry") {
+      void this._inspectRules();
+      this.shadowRoot.querySelector("#inspection-search").focus();
+    }
+    if (action === "inspection-back") {
+      this._inspectionRequest = null;
+      this._screen = "overview";
+      this._render();
+      this._restoreDeviceNavigation(this._inspectionReturn);
+      this._inspectionReturn = null;
       return;
     }
     if (action === "show-devices") {
@@ -3684,6 +3762,60 @@ function buildRuleViewModels(rules, world, states) {
   });
 }
 
+function inspectionRows(result, world, states) {
+  const rows = [];
+  const add = (type, label, text) => rows.push({ type, label, text });
+  const declared = new Map();
+  const authoredIds = new Map(result.inspection.map(rule => [rule.id, rule.rule_id]));
+  const liveTargets = new Map((world?.authored_rules || []).map(rule => [rule.rule_id, rule.targets || []]));
+  for (const rule of result.inspection) {
+    if (!declared.has(rule.rule_id)) declared.set(rule.rule_id, []);
+    declared.get(rule.rule_id).push(rule);
+  }
+  for (const [id, rules] of declared) {
+    const inputs = [...new Set(rules.flatMap(rule => rule.inputs))].sort();
+    const targets = [...new Set(rules.map(rule => rule.target).filter(Boolean))].sort();
+    const observed = (liveTargets.get(id) || []).filter(target => !targets.includes(target));
+    const outputs = [
+      ...targets,
+      ...(rules.some(rule => rule.dynamic_targets) ? ["dynamic targets"] : []),
+      ...(observed.length ? [`runtime targets: ${observed.join(", ")}`] : []),
+    ];
+    const sources = [...inputs, ...(rules.some(rule => rule.dynamic_inputs) ? ["dynamic inputs"] : [])];
+    const enabled = rules.some(rule => rule.enabled) ? "" : " (disabled)";
+    add("dependencies", "Dependencies", `${sources.join(", ") || "No static inputs"} → ${id}${enabled} → ${outputs.join(", ") || "No durable targets"}`);
+    for (const entity of new Set([...inputs, ...targets])) {
+      if (states && /^[a-z0-9_]+\.[a-z0-9_]+$/.test(entity) && !Object.hasOwn(states, entity)) {
+        add("references", "State not visible", `${entity} · ${id}`);
+      }
+    }
+    for (const rule of rules) {
+      for (const { target, operation, fields } of rule.modifiers) {
+        add("modifiers", "Modifier", `${id} · ${target || "dynamic targets"} · ${operation} ${fields.join(", ")}`);
+      }
+    }
+  }
+  const describeWriter = item => authoredIds.get(item.rule_id) || item.rule_id || item.authority;
+  for (const target of world?.targets || []) {
+    for (const field of target.fields || []) {
+      if (!field.provider || !field.losing_providers?.length) continue;
+      const provider = describeWriter(field.provider);
+      const shadowed = field.losing_providers.map(describeWriter);
+      add("observed", "Observed shadowing", `${target.target}.${field.field} · ${provider} provides the field · shadowed: ${shadowed.join(", ")}`);
+    }
+  }
+  for (const finding of result.errors || []) add("references", "Validation error", finding.message);
+  for (const warning of result.warnings || []) {
+    const certainty = warning.certainty || (warning.code === "contradictory_floor_cap" ? "possible" : "advisory");
+    const label = { definite: "Definite", possible: "Possible", advisory: "Warning" }[certainty];
+    const detail = warning.code === "same_target_field_shadowing" ? " write overlap" : "";
+    const ids = warning.rule_ids || (warning.rule_id ? [warning.rule_id] : []);
+    const context = [warning.target, ...ids].filter(value => value && !warning.message.includes(value));
+    add(certainty, label + detail, [warning.message, ...context].join(" · "));
+  }
+  return rows;
+}
+
 function buildDeviceGroups(world, rules, hass, search) {
   const { states = {}, entities = {}, devices = {}, areas = {} } = hass;
   const targets = new Map();
@@ -4220,6 +4352,10 @@ const styles = `
   .device-target > summary { cursor: pointer; min-height: 44px; align-content: center; }
   .device-target > summary span { display: inline-block; margin-inline-start: 4px; }
   .device-target > h3 { margin-top: 12px; }
+  .rule-inspection li { margin-block: 0.45rem; overflow-wrap: anywhere; }
+  .rule-inspection ul { padding-inline-start: 1.4rem; }
+  .rule-inspection .actions { flex-wrap: wrap; }
+  .rule-inspection input { max-width: 100%; }
   .overview { max-width: 920px; margin: auto; } .ledger-head { padding: 12px 16px; border-radius: 10px; margin-bottom: 18px; background: var(--card-background-color); }
   .loading-placeholder { padding: 24px; border-radius: 12px; margin-bottom: 18px; background: var(--secondary-background-color); color: var(--secondary-text-color); }
   .workspace { max-width: 1000px; margin: auto; display: flex; flex-direction: column; gap: 14px; }

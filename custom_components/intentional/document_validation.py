@@ -9,6 +9,7 @@ from typing import Any
 
 from ._engine.capabilities import EFFECT_ONLY_DOMAINS
 from ._engine.engine import Engine
+from ._engine.when_parser import referenced_entities
 from ._engine.yaml_loader import RuleLoadError, load_rules_from_string
 
 DANGEROUS_TARGET_DOMAINS = frozenset({"lock", "alarm_control_panel", "cover", "valve", "climate"})
@@ -257,6 +258,36 @@ def document_policy_findings(rules: list[Any]) -> dict[str, list[dict[str, Any]]
     return {"errors": errors, "warnings": warnings[:MAX_POLICY_WARNINGS]}
 
 
+def inspection_rules(rules: list[Any]) -> list[dict[str, Any]]:
+    """Describe static links without expanding selectors or evaluating templates."""
+    rows = []
+    for rule in rules:
+        groups = (
+            *rule.observation_groups, *rule.hold_observation_groups,
+            *rule.hold_until_observation_groups,
+        )
+        observations = (*rule.observe_selectors, *(group.selector for group in groups))
+        inputs = set(referenced_entities([rule]))
+        inputs.update(selector.entity for selector in observations if selector.entity)
+        if rule.hysteresis:
+            inputs.add(rule.hysteresis.entity)
+        rows.append({
+            "id": rule.id,
+            "rule_id": _authored_id(rule),
+            "enabled": rule.enabled,
+            "inputs": sorted(inputs),
+            "target": rule.target,
+            "dynamic_inputs": any(not selector.entity for selector in observations),
+            "dynamic_targets": bool(rule.intent_selectors),
+            "modifiers": [
+                {"target": target, "operation": op, "fields": sorted(getattr(output, op))}
+                for output, target in [(rule, rule.target), *((selector, "") for selector in rule.intent_selectors)]
+                for op in ("cap", "floor", "offset", "multiply") if getattr(output, op)
+            ],
+        })
+    return rows
+
+
 def load_and_preflight_document(contents: str) -> tuple[list[Any], dict[str, list[dict[str, Any]]]]:
     """Completely validate a document and reject document-wide policy errors."""
     rules, findings = validate_document(contents)
@@ -308,7 +339,14 @@ def _is_number(value: Any) -> bool:
 
 
 def _is_unconditional(rule: Any) -> bool:
-    return str(getattr(rule, "when", "")).strip().lower() in {"true", "'true'", '"true"'}
+    return (
+        str(getattr(rule, "when", "")).strip().lower() in {"true", "'true'", '"true"'}
+        and getattr(rule, "enabled", True)
+        and not any(
+            getattr(rule, field, None)
+            for field in ("observe_selectors", "observation_groups", "hysteresis", "for_ms", "for_entity", "edge_created")
+        )
+    )
 
 
 def _pair_certainty(left: Any, right: Any) -> tuple[str, str]:

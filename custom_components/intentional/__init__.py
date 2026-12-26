@@ -458,11 +458,13 @@ async def _async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     # imported once when the storage document does not exist yet.
     try:
         initial_rules = await rule_store.async_load_or_import(rule_dir)
+        initial_generation = rule_store.generation
     except RuleLoadError as err:
         _LOGGER.error("Could not load stored rules: %s", err)
         # Don't fail the whole integration — let the user fix the file
         # and call `intentional.reload` to retry. We log the error.
         initial_rules = []
+        initial_generation = None
     except Exception as err:
         raise ConfigEntryNotReady(f"Failed to load rules: {err}") from err
 
@@ -635,7 +637,7 @@ async def _async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             "mobile_app_notification_action", _handle_mobile_alert_action
         )
     )
-    _runtime = TickRuntime(tick_interval_ms=tick_interval_ms)
+    _runtime = TickRuntime(tick_interval_ms=tick_interval_ms, rule_generation=initial_generation)
     hass.data[DOMAIN][runtime_key(entry.entry_id)] = _runtime
     # Prefer graceful shutdown; unload cancels a stalled worker after a
     # bounded grace period, keeping unfinished durable obligations retryable.
@@ -654,16 +656,18 @@ async def _async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     )
     hass.data[DOMAIN][lifecycle_writer_key(entry.entry_id)] = lifecycle_writer
 
-    async def _prepare_rules(contents: str) -> tuple[list[Rule], frozenset[str]]:
+    async def _prepare_rules(contents: str) -> tuple[list[Rule], frozenset[str], str | None]:
+        generation = rule_store.generation if contents == rule_store.contents else None
         try:
             new_rules = await rule_store.async_preflight(contents)
         except Exception as err:
             raise HomeAssistantError(f"Rule reload failed: {err}") from err
-        return new_rules, referenced_entities(new_rules)
+        return new_rules, referenced_entities(new_rules), generation
 
-    async def _commit_rules(prepared: tuple[list[Rule], frozenset[str]]) -> None:
-        new_rules, new_referenced = prepared
+    async def _commit_rules(prepared: tuple[list[Rule], frozenset[str], str | None]) -> None:
+        new_rules, new_referenced, generation = prepared
         async with _runtime.mutation_lock:
+            _runtime.rule_generation = None
             unchanged_ids = engine.load_rules(new_rules)
             _apply_membership_change(hass, engine, selector_planner.configure(new_rules, new_referenced | engine.manual_observation_entities()))
             sync_time_context_into_engine(engine, dt_util.now())
@@ -681,6 +685,7 @@ async def _async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 for selector in rule.intent_selectors for target in selector_planner.resolve(selector)
             )
             _reconciler.retain_targets(retained_targets)
+            _runtime.rule_generation = generation
             _runtime.advance_revision()
             lifecycle_writer.mutated()
             alert_observations = engine.alert_observations(

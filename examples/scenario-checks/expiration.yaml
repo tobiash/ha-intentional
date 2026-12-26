@@ -1,0 +1,8 @@
+rules:
+  - id: timed-light
+    when: binary_sensor.timer_request == "on"
+    emit:
+      target: light.timer_example
+      set: {state: "on"}
+      ttl: 5s
+    authority: automation

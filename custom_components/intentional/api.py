@@ -121,6 +121,7 @@ from .const import CONF_RULE_DIR, DEFAULT_RULE_DIR, DOMAIN  # noqa: TID252
 from .decision_log import CAPACITY, MAX_QUERY_LIMIT, decision_log_key
 from .diagnostics import list_diagnostics  # noqa: TID252
 from .document_validation import (  # noqa: TID252
+    inspection_rules,
     load_and_preflight_document,
     validate_document,
 )
@@ -1133,6 +1134,7 @@ class IntentionalValidateView(HomeAssistantView):
                     "authored_rules": authoring_rules_from_raw(_raw_rule_items_from_yaml(contents)) if not findings["errors"] else [],
                     "errors": findings["errors"],
                     "warnings": [*findings["warnings"], *_validation_warnings(hass, rules)],
+                    **({"inspection": inspection_rules(rules)} if data.get("inspection") is True else {}),
                 }
             ),
             status=(
@@ -2277,6 +2279,8 @@ class IntentionalWorldView(HomeAssistantView):
             return _error("Integration not configured", "not_configured", 503)
 
         world = engine.world_model()
+        runtime = _runtime_for(hass)
+        world["rule_generation"] = runtime.rule_generation if runtime is not None else None
         entities: dict[str, dict[str, Any]] = {}
         for record in world["desired_records"]:
             target = record["target"]
