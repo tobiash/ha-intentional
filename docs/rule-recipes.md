@@ -1,6 +1,6 @@
 # Starter recipes
 
-In the Intentions panel, open **Create or import → Create Rule → Starter recipes**. Choose a recipe,
+In the Intentions panel, open **Create rule → Starter recipes**. Choose a recipe,
 select entities, then choose **Fill rule draft**. The rule starts disabled.
 Edit its settings, enable it when ready, then use **Review changes** and
 **Apply changes**. Replacing an edited rule draft requires confirmation.
@@ -16,3 +16,5 @@ Edit its settings, enable it when ready, then use **Review changes** and
 Recipes withdraw their requests when the condition and any hold end. Other
 rules and target defaults determine what happens next. The existing document
 and its comments stay intact when the new rule is appended.
+
+For document YAML or Home Assistant automation migration, open **Import and migration** on the Rules overview.

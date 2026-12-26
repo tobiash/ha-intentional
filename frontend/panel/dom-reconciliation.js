@@ -25,6 +25,8 @@ function reconcileDom(current, next) {
       if (disclosure && attr.name === "open") continue;
       if (current.getAttribute(attr.name) !== attr.value) current.setAttribute(attr.name, attr.value);
     }
+    // Recipe entity options are populated only while the disclosure is open.
+    if (current.hasAttribute("data-recipe-entity")) return;
     if (["INPUT", "TEXTAREA"].includes(current.tagName)) {
       if (current.hasAttribute("data-scenario-field") && current.type === "checkbox") current.checked = next.checked;
       if (current.getRootNode().activeElement !== current && current.value !== next.value) current.value = next.value;

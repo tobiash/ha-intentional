@@ -78,6 +78,7 @@
     this._renderedViewKey = viewKey;
     this._bindEvents(preserveEditor);
     restoreViewState(this.shadowRoot, viewState);
+    if (replaceEditor) this._refreshRecipeChoices();
     if (navigate) {
       const title = this.shadowRoot.querySelector("h1, h2");
       if (title) {

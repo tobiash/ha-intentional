@@ -47,8 +47,7 @@ def test_recipe_fills_disabled_draft_and_requires_review(page, recipe, label, tr
         }""",
         original,
     )
-    page.get_by_text("Create or import", exact=True).click()
-    page.get_by_role("button", name="Create Rule", exact=True).click()
+    page.get_by_role("button", name="Create rule", exact=True).click()
     summary = page.locator("[data-editor-disclosure=recipes] > summary")
     summary.focus()
     summary.press("Enter")
@@ -88,8 +87,7 @@ def test_recipe_fills_disabled_draft_and_requires_review(page, recipe, label, tr
 
 def test_cancel_recipe_replacement_keeps_draft(page):  # noqa: F811
     page.evaluate("panel.hass = hass")
-    page.get_by_text("Create or import", exact=True).click()
-    page.get_by_role("button", name="Create Rule", exact=True).click()
+    page.get_by_role("button", name="Create rule", exact=True).click()
     page.get_by_label("Reason", exact=False).fill("Keep my draft")
     before = page.evaluate("panel._candidateContents()")
     page.get_by_text("Starter recipes", exact=True).click()
@@ -103,8 +101,7 @@ def test_cancel_recipe_replacement_keeps_draft(page):  # noqa: F811
 @pytest.mark.parametrize("open_on_update", [True, False])
 def test_recipe_refresh_preserves_draft_and_selection(page, open_on_update):  # noqa: F811
     page.evaluate("panel.hass = hass")
-    page.get_by_text("Create or import", exact=True).click()
-    page.get_by_role("button", name="Create Rule", exact=True).click()
+    page.get_by_role("button", name="Create rule", exact=True).click()
     page.get_by_label("Reason", exact=False).fill("Keep my draft")
     before = page.evaluate("panel._candidateContents()")
     summary = page.get_by_text("Starter recipes", exact=True)
@@ -136,3 +133,66 @@ def test_recipe_refresh_preserves_draft_and_selection(page, open_on_update):  # 
     trigger.select_option("binary_sensor.replacement")
     assert page.evaluate("panel._candidateContents()") == before
     assert page.evaluate("panel._dirty")
+
+
+def test_create_rule_keyboard_navigation_at_320px(page):  # noqa: F811
+    page.set_viewport_size({"width": 320, "height": 800})
+    page.evaluate("""() => {
+      window.recipeScans = 0;
+      const choices = panel._recipeChoices;
+      panel._recipeChoices = function (...args) {
+        recipeScans++;
+        return choices.apply(this, args);
+      };
+      panel.hass = hass;
+    }""")
+    create = page.get_by_role("button", name="Create rule", exact=True)
+    create.wait_for()
+    assert create.count() == 1
+    assert create.evaluate("node => Boolean(node.closest('.device-entry'))")
+    create.press("Enter")
+    summary = page.get_by_text("Starter recipes", exact=True)
+    assert summary.evaluate("node => node === node.getRootNode().activeElement")
+    page.evaluate("panel._render({replaceEditor: true})")
+    assert page.evaluate("recipeScans") == 0
+    page.keyboard.press("Enter")
+    page.keyboard.press("Tab")
+    recipe = page.get_by_label("Recipe", exact=True)
+    assert recipe.evaluate("node => node === node.getRootNode().activeElement")
+    trigger = page.get_by_label("Motion or occupancy sensor")
+    trigger.locator('option[value="binary_sensor.motion"]').wait_for(state="attached")
+    assert trigger.locator("option").evaluate_all("options => options.map(o => o.value)") == [
+        "", "binary_sensor.motion",
+    ]
+    assert page.evaluate("document.documentElement.scrollWidth <= 320")
+    page.get_by_label("Reason", exact=False).fill("Keep my draft")
+    before = page.evaluate("panel._candidateContents()")
+    page.once("dialog", lambda dialog: dialog.accept())
+    page.get_by_role("button", name="All rules").press("Enter")
+    assert create.evaluate("node => node === node.getRootNode().activeElement")
+    page.once("dialog", lambda dialog: dialog.dismiss())
+    page.keyboard.press("Enter")
+    assert create.evaluate("node => node === node.getRootNode().activeElement")
+    page.get_by_role("button", name="Continue editing").press("Enter")
+    assert page.evaluate("panel._candidateContents()") == before
+
+
+def test_create_rule_waits_for_document_and_recovers_after_reload(page):  # noqa: F811
+    page.evaluate("""() => {
+      const original = api;
+      window.api = (method, path, data) => path === 'rules/document'
+        ? new Promise((_, reject) => { window.rejectDocument = reject; })
+        : original(method, path, data);
+      window.restoreApi = () => { window.api = original; };
+      panel.hass = hass;
+    }""")
+    create = page.get_by_role("button", name="Create rule", exact=True)
+    create.wait_for()
+    assert create.is_disabled()
+    page.evaluate("rejectDocument(new Error('Document unavailable'))")
+    page.get_by_role("heading", name="Could not load your rules").wait_for()
+    assert create.is_disabled()
+    page.evaluate("restoreApi()")
+    page.get_by_role("button", name="Reload").click()
+    create.click()
+    page.get_by_role("heading", name="New rule").wait_for()
