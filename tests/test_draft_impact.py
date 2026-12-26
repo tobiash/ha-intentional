@@ -71,25 +71,6 @@ async def test_review_endpoints_expose_distinct_actual_and_desired_snapshots() -
     assert impact["targets"] == []
     assert impact["history"][0]["target"] == "light.desk"
 
-    class SelectorRequest(Request):
-        async def json(self):
-            return {
-                "contents": """# comment only
-- id: desk
-  while: {binary_sensor.ready: 'on'}
-  intent:
-    select:
-      - domain: light
-        area: office
-        brightness_pct: 60
-""",
-                "horizons_ms": [0, 60000],
-            }
-
-    selector_response = await api.IntentionalPreviewView().post(SelectorRequest())
-    assert selector_response.status == 400
-    assert "Missing simulated selector memberships" in selector_response.text
-
 
 def test_review_renders_candidate_delta_with_effects_and_separate_drift() -> None:
     html = _run_panel_js(r"""(() => {

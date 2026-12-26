@@ -29,8 +29,6 @@ from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant, ServiceCall, State, callback
 from homeassistant.exceptions import ConfigEntryError, ConfigEntryNotReady, HomeAssistantError
 from homeassistant.helpers import config_validation as cv
-from homeassistant.helpers import device_registry as dr
-from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.storage import Store
 from homeassistant.helpers.typing import ConfigType
 from homeassistant.util import dt as dt_util
@@ -89,7 +87,7 @@ from .publication import EntityPublication, publication_key
 from .rule_mutation import RuleMutationCoordinator, mutation_coordinator_key
 from .rule_store import StorageRuleStore, rule_store_key
 from .runtime_context import IntentionalContextTracker, new_intentional_context
-from .selector_ingest import MembershipChange, SelectorMembershipPlanner
+from .selector_ingest import MembershipChange, SelectorMembershipPlanner, ha_selector_planner
 from .sensor import IntentionalSummarySensor, IntentionalTargetSensor
 from .tick_driver import TickDriver
 
@@ -415,25 +413,7 @@ async def _async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     rule_dir = entry.data.get(CONF_RULE_DIR, DEFAULT_RULE_DIR)
 
-    entity_registry = er.async_get(hass)
-    device_registry = dr.async_get(hass)
-
-    def _entry_area(entry: Any) -> str | None:
-        if entry.area_id is not None:
-            return entry.area_id
-        if entry.device_id is None:
-            return None
-        device = device_registry.async_get(entry.device_id)
-        return device.area_id if device is not None else None
-
-    selector_planner = SelectorMembershipPlanner(
-        lambda: entity_registry.entities.values(),
-        area_for_entry=_entry_area,
-        state_entity_ids=lambda: (state.entity_id for state in hass.states.async_all()),
-        state_metadata=lambda entity_id: (
-            dict(state.attributes) if (state := hass.states.get(entity_id)) is not None else None
-        ),
-    )
+    selector_planner = ha_selector_planner(hass)
     engine = Engine(
         selector_resolver=selector_planner.resolve,
         template_timezone=dt_util.DEFAULT_TIME_ZONE,
