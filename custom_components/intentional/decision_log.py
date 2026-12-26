@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
 from collections import deque
@@ -19,6 +20,7 @@ _LOGGER = logging.getLogger(__name__)
 CAPACITY = 1024
 MAX_QUERY_LIMIT = 500
 SAVE_DELAY_SECONDS = 30
+STORAGE_TIMEOUT_SECONDS = 2
 _EVENT_KINDS = frozenset({
     "service_applied", "service_failed", "service_denied_target_policy",
     "service_target_policy_recovered", "withdraw_cancelled_user_change",
@@ -35,6 +37,10 @@ _TRANSITION_KINDS = frozenset({
 
 def decision_log_key(entry_id: str) -> str:
     return f"intentional_decision_log_{entry_id}"
+
+
+def _cause(rule_id: str) -> tuple[str, str | None]:
+    return ("rule", rule_id[:128]) if rule_id else ("manual", None)
 
 
 class DecisionLog:
@@ -55,12 +61,17 @@ class DecisionLog:
         if self._store is None:
             return
         try:
-            rows = await self._store.async_load()
-        except (HomeAssistantError, OSError, NotImplementedError):
+            async with asyncio.timeout(STORAGE_TIMEOUT_SECONDS):
+                rows = await self._store.async_load()
+        except (HomeAssistantError, OSError, KeyError, TypeError, NotImplementedError):
             self._store = None
             _LOGGER.warning("Could not load Intentional decision history; using memory only")
             return
+        if rows is None:
+            return
         if not isinstance(rows, list):
+            self._store = None
+            _LOGGER.warning("Invalid Intentional decision history format; using memory only")
             return
         for row in rows[-CAPACITY:]:
             if (
@@ -95,9 +106,13 @@ class DecisionLog:
     async def async_flush(self) -> None:
         if self._store is not None and self._dirty:
             try:
-                await self._store.async_save(self._snapshot())
+                async with asyncio.timeout(STORAGE_TIMEOUT_SECONDS):
+                    await self._store.async_save(self._snapshot())
                 self._dirty = False
             except (HomeAssistantError, OSError):
+                # Prevent a pending delayed callback from initiating a write
+                # after this entry has been unloaded.
+                self._store.make_read_only()
                 _LOGGER.warning("Could not save Intentional decision history")
 
     def record(self, target: str, kind: str, source=None, rule_id=None, *, withdraw=False, policy_code=None) -> None:
@@ -126,7 +141,7 @@ class DecisionLog:
             winner = resolved.winning_intent if resolved else None
             if winner is None:
                 continue
-            cause = ("rule", winner.rule_id[:128]) if winner.rule_id else ("manual", None)
+            cause = _cause(winner.rule_id)
             causes[target] = cause
             if self._causes.get(target) != cause:
                 self.record(target, "cause_changed", *cause)
@@ -134,8 +149,12 @@ class DecisionLog:
             self.record(target, "cause_released", *self._causes[target])
         for event in events:
             if event.kind in _EVENT_KINDS and event.target:
-                withdraw = event.details.get("withdraw") is True or event.kind.startswith("withdraw_")
-                cause = self._causes.get(event.target) if withdraw else causes.get(event.target)
+                withdraw = event.withdrawal
+                if withdraw:
+                    rule_id = event.withdrawal_rule_id
+                    cause = None if rule_id is None else _cause(rule_id)
+                else:
+                    cause = causes.get(event.target)
                 self.record(
                     event.target, event.kind, *(cause or (None, None)),
                     withdraw=withdraw, policy_code=event.details.get("code"),

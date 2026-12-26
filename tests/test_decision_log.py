@@ -85,3 +85,52 @@ async def test_admin_query_target_time_limit_and_unloaded(monkeypatch):
         assert (await view.get(request(query))).status == 400
     hass.data.clear()
     assert (await view.get(request())).status == 503
+
+
+async def test_withdrawal_denial_and_retry_retain_last_applied_rule():
+    from custom_components.intentional._engine.reconciliation import Reconciliation
+    from tests.test_reconciliation import _FakeAdapter, _NoContextTracker
+
+    now = 0
+    engine = Engine(clock_fn=lambda: now)
+    engine.load_rules([
+        Rule(id="desk-on", when="input_boolean.desk == 'on'", target="light.desk", set={"state": "on"}),
+    ])
+    history = decision_log.DecisionLog()
+    adapter = _FakeAdapter()
+    tracker = _NoContextTracker()
+    reconciler = Reconciliation(
+        drift_override_ttl_ms=0, drift_confirmation_ms=0,
+        service_failure_backoff_ms=100, retry_jitter_fn=lambda _target, _failures, delay: delay,
+    )
+
+    async def cycle(at):
+        nonlocal now
+        now = at
+        engine.evaluate_all()
+        resolved = {}
+        events = await reconciler.tick(engine, adapter, tracker, now, resolved_targets=resolved)
+        history.capture(resolved, events)
+
+    engine.update_state("input_boolean.desk", "on")
+    adapter.set_state("light.desk", "off")
+    await cycle(0)
+    engine.update_state("input_boolean.desk", "off")
+    adapter.set_state("light.desk", "unavailable")
+    await cycle(10)
+
+    adapter.set_state("light.desk", "on")
+    adapter._fail_next = True
+    await cycle(20)
+    await cycle(30)
+    assert history.query(limit=1)[0]["kind"] == "service_failed"
+    await cycle(121)
+
+    rows = [row for row in history.query() if row["withdraw"]]
+    assert [row["kind"] for row in rows] == [
+        "service_applied", "service_failed",
+        "service_target_policy_recovered", "service_denied_target_policy",
+    ]
+    assert {row["rule_id"] for row in rows} == {"desk-on"}
+    assert rows[-1]["policy_code"] == "target_unavailable"
+    assert adapter.calls[-1][:2] == ("light", "turn_off")

@@ -1736,3 +1736,95 @@ async def test_decision_history_persistence_requires_opt_in(hass, config_entry):
     assert not hass.data[DOMAIN][key].persistent
     assert all(row["kind"] != "manual_override" for row in hass.data[DOMAIN][key].query())
     assert await Store(hass, 1, key).async_load() is None
+
+
+async def test_malformed_decision_history_envelope_does_not_prevent_setup(
+    hass, config_entry, monkeypatch, tmp_path,
+):
+    from homeassistant.helpers.storage import Store
+    from homeassistant.setup import async_setup_component
+
+    from custom_components.intentional.decision_log import decision_log_key
+
+    key = decision_log_key(config_entry.entry_id)
+    path = tmp_path / key
+    path.write_text('{"data": []}')
+    mocked_load = Store._async_load
+
+    async def load_envelope(store):
+        if store.key == key:
+            # Bypass the test harness's mock storage only for this file.
+            store.path = str(path)
+            return await store._async_load_data()
+        return await mocked_load(store)
+
+    with monkeypatch.context() as storage_patch:
+        storage_patch.setattr(Store, "_async_load", load_envelope)
+        assert await async_setup_component(hass, DOMAIN, {DOMAIN: {"persist_decision_log": True}})
+        await _setup_and_wait(hass, config_entry)
+    history = hass.data[DOMAIN][key]
+    assert not history.persistent
+    assert history.query() == []
+    await hass.services.async_call(DOMAIN, "fire", {"target": "light.test", "state": "off"}, blocking=True)
+    assert history.query(limit=1)[0]["kind"] == "manual_override"
+    assert path.read_text() == '{"data": []}'
+
+
+@pytest.mark.parametrize("stalled_remove", [False, True])
+async def test_decision_storage_io_failure_bounds_unload_and_disables_opt_out_access(
+    hass, config_entry, monkeypatch, caplog, stalled_remove,
+):
+    from homeassistant.helpers.storage import Store
+    from homeassistant.setup import async_setup_component
+
+    from custom_components import intentional
+    from custom_components.intentional import decision_log
+
+    key = decision_log.decision_log_key(config_entry.entry_id)
+    save_started = asyncio.Event()
+    remove_started = asyncio.Event()
+    real_save = Store.async_save
+    real_remove = Store.async_remove
+    real_load = Store.async_load
+
+    async def stalled_save(store, data):
+        if store.key == key:
+            save_started.set()
+            await asyncio.Event().wait()
+        await real_save(store, data)
+
+    async def failed_remove(store):
+        if store.key == key:
+            remove_started.set()
+            if stalled_remove:
+                await asyncio.Event().wait()
+            raise PermissionError("test disk failure")
+        await real_remove(store)
+
+    async def fail_if_loaded(store):
+        assert store.key != key
+        return await real_load(store)
+
+    assert await async_setup_component(hass, DOMAIN, {DOMAIN: {"persist_decision_log": True}})
+    await _setup_and_wait(hass, config_entry)
+    await hass.services.async_call(DOMAIN, "fire", {"target": "light.test", "state": "off"}, blocking=True)
+    monkeypatch.setattr(decision_log, "STORAGE_TIMEOUT_SECONDS", 0.02)
+    monkeypatch.setattr(Store, "async_save", stalled_save)
+    async with asyncio.timeout(1):
+        assert await hass.config_entries.async_unload(config_entry.entry_id)
+    assert save_started.is_set()
+    assert key not in hass.data[DOMAIN]
+    assert "Could not save Intentional decision history" in caplog.text
+
+    with monkeypatch.context() as storage_patch:
+        storage_patch.setattr(Store, "async_remove", failed_remove)
+        storage_patch.setattr(Store, "async_load", fail_if_loaded)
+        storage_patch.setattr(intentional, "STORAGE_TIMEOUT_SECONDS", 0.02)
+        await intentional.async_setup(hass, {})
+        async with asyncio.timeout(1):
+            await _setup_and_wait(hass, config_entry)
+    assert remove_started.is_set()
+    history = hass.data[DOMAIN][key]
+    assert not history.persistent
+    assert all(row["kind"] != "manual_override" for row in history.query())
+    assert "Could not remove Intentional decision history" in caplog.text

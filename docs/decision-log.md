@@ -14,8 +14,10 @@ With persistence enabled, Home Assistant saves a private local snapshot after
 up to a 30-second batching window and flushes pending updates on normal
 shutdown or unload. An unclean shutdown can lose unflushed records. Disabling
 persistence and restarting, or removing the config entry, removes the stored
-snapshot. Entity and rule identifiers can reveal household activity. Keep
-them free of secrets.
+snapshot when storage I/O succeeds. An unreadable history falls back to
+memory. Failed or timed-out removal reports a warning and can leave the file
+on disk. In-memory history starts fresh when persistence is disabled. Entity
+and rule identifiers can reveal household activity. Keep them free of secrets.
 
 ## Admin API
 
@@ -30,7 +32,8 @@ Each event contains `timestamp_ms`, `target`, `kind`, nullable `source`
 (`rule` or `manual`), nullable `rule_id` (up to 128 characters), `withdraw`,
 and nullable `policy_code` (an allowlisted policy reason). Cause transitions
 track the primary winner from the committed reconciliation cycle. A release
-entry carries the prior winner.
+entry carries the prior winner. Withdrawal outcomes use the winner retained
+by reconciliation, including across retries.
 
 | Kind | Meaning |
 | --- | --- |

@@ -78,7 +78,7 @@ from .const import (
     STORAGE_KEY,
     STORAGE_VERSION,
 )
-from .decision_log import DecisionLog, decision_log_key
+from .decision_log import STORAGE_TIMEOUT_SECONDS, DecisionLog, decision_log_key
 from .diagnostics import (
     DiagnosticRateLimiter,
     record_diagnostic,
@@ -905,7 +905,8 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
 async def _async_remove_decision_history(store: Store) -> None:
     try:
-        await store.async_remove()
+        async with asyncio.timeout(STORAGE_TIMEOUT_SECONDS):
+            await store.async_remove()
     except (HomeAssistantError, OSError):
         _LOGGER.warning("Could not remove Intentional decision history")
 
