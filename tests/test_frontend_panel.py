@@ -1250,3 +1250,21 @@ def test_rejected_preview_keeps_draft_out_of_apply_step() -> None:
       return [panel._screen, panel._stage, panel._error, panel._busy];
     })()""")
     assert result == ["edit", "Draft", "Invalid target", False]
+
+
+def test_devices_include_missing_and_inactive_targets_without_inventing_desired_state() -> None:
+    html = _run_panel_js(r"""(() => {
+      const panel = new IntentionalPanel();
+      panel._hass = {states: {}, entities: {'switch.waiting': {name: '<Waiting>'}}};
+      panel._world = {
+        authored_rules: [{rule_id: 'paused', paused: true, targets: ['switch.waiting']}],
+        desired_records: [{target: 'switch.active', desired: {state: 'on'}}],
+        lifecycle: {intents: [{target: 'switch.active', rule_id: 'timed', created_at_ms: 1000, ttl_ms: 5000}]}
+      };
+      return panel._renderDevices();
+    })()""")
+    assert "&lt;Waiting&gt;" in html
+    assert "Paused" in html
+    assert "No active desired state reported" in html
+    assert "state: on" in html
+    assert "expires at" in html

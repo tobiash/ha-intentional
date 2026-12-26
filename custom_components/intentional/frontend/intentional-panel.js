@@ -47,6 +47,8 @@ class IntentionalPanel extends HTMLElement {
     this._historyLoading = false;
     this._workspace = "intent";
     this._screen = "overview";
+    this._deviceSearch = "";
+    this._deviceReturn = null;
     this._rules = [];
     this._ruleSearch = "";
     this._rulePhaseFilter = "all";
@@ -212,6 +214,8 @@ class IntentionalPanel extends HTMLElement {
   async _load() {
     const request = ++this._loadRequest;
     this._overviewReturn = null;
+    this._deviceReturn = null;
+    this._devicesOverviewReturn = null;
     this._worldPromise = null;
     this._world = null;
     this._worldError = "";
@@ -1169,9 +1173,72 @@ class IntentionalPanel extends HTMLElement {
     return `<section class="overview">
       <div class="ledger-head ${this._worldError || attention || unconfirmed || degraded ? "needs-attention" : !this._world ? "loading" : ""}" role="status"><h2>${escapeHtml(title)}</h2>${detail ? `<p>${escapeHtml(detail)}</p>` : ""}${this._worldError ? `<p>${escapeHtml(this._worldError)}</p><button class="secondary" data-action="refresh-world">Retry live status</button>` : ""}${this._worldUpdatedAt && this._world && this._worldError ? `<small>Last checked ${escapeHtml(new Date(this._worldUpdatedAt).toLocaleTimeString())}</small>` : ""}</div>
       ${!this._world && !this._worldError ? `<div class="loading-placeholder" aria-hidden="true">Loading live status…</div>` : ""}
+      <div class="actions device-entry"><button class="secondary" data-action="show-devices" ${this._documentLoading ? "disabled" : ""}>Browse devices</button></div>
       <div class="ledger">${this._renderRules(rules)}</div>
       <details class="create" data-key="create"><summary>Create or import</summary><div class="actions"><button data-action="new-rule">Create Rule</button><button class="secondary" data-action="show-document">Import or edit document YAML</button><button class="secondary" data-action="migration-discover">Migrate HA automation</button></div>${this._renderMigration()}</details>
     </section>`;
+  }
+
+  _renderDevices() {
+    const groups = buildDeviceGroups(this._world || {}, this._ledgerRules(), this._hass || {}, this._deviceSearch);
+    return `<section class="overview device-explorer">
+      <button class="secondary" data-action="devices-overview">All rules</button>
+      <h1>Devices</h1>
+      <label for="device-search">Search devices or entities</label>
+      <input id="device-search" type="search" value="${escapeHtml(this._deviceSearch)}">
+      ${this._worldError ? `<p role="status">${this._world ? "Showing the last Intentional snapshot." : "Intentional live status unavailable."} <button class="secondary" data-action="refresh-world">Retry live status</button></p>` : ""}
+      ${!this._world && !this._worldError ? '<p role="status">Loading live status…</p>' : ""}
+      ${this._loadError ? '<p role="status">Rule document unavailable. Some rule details may be missing.</p>' : ""}
+      ${groups.length ? groups.map(group => `<section class="card device-group" data-key="${escapeHtml(group.key)}">
+        <h2>${escapeHtml(group.name)}${group.area ? ` <small class="muted">· ${escapeHtml(group.area)}</small>` : ""}</h2>
+        ${group.targets.map(target => this._renderDeviceTarget(target)).join("")}
+      </section>`).join("") : this._world || this._worldError ? `<p>${this._deviceSearch.trim() ? "No targets match your search." : "No known Intentional targets."}</p>` : ""}
+    </section>`;
+  }
+
+  _renderDeviceTarget(target) {
+    const { id, title, projection, rules, intents } = target;
+    const runtime = projection?.reconciliation || {};
+    const manual = projection?.manual_override;
+    const desired = projection?.desired ?? target.record?.desired;
+    const observed = this._targetActual(target);
+    const actualValues = Object.fromEntries(Object.keys(desired || {}).filter(field => field !== "state"
+      && observed.attributes?.[field] != null).map(field => [field, observed.attributes[field]]));
+    const actual = [this._targetState(target, observed) || "Unknown", Object.keys(actualValues).length ? formatValue(actualValues) : ""].filter(Boolean).join(" · ");
+    const contributing = new Set((projection?.fields || []).flatMap(field => [field.provider?.rule_id, ...(field.modifiers || []).map(item => item.rule_id)]).filter(Boolean));
+    const fields = (projection?.fields || []).map(field => `<li><strong>${escapeHtml(field.field)}</strong>
+      ${field.provider ? `<span>Set by ${this._ruleLink(field.provider.rule_id)}</span>` : ""}
+      ${(field.modifiers || []).map(item => `<span>${escapeHtml(item.operation)} ${escapeHtml(formatValue(item.value))} from ${this._ruleLink(item.rule_id)}</span>`).join("")}
+      ${field.losing_providers?.length ? `<span>Overridden: ${field.losing_providers.map(item => this._ruleLink(item.rule_id)).join(", ")}</span>` : ""}
+      </li>`).join("");
+    const timers = [
+      ...intents.filter(intent => intent.rule_id && Number.isFinite(intent.created_at_ms) && Number.isFinite(intent.ttl_ms))
+        .map(intent => `<li>${this._ruleLink(intent.rule_id)} expires at ${escapeHtml(formatMsTimestamp(intent.created_at_ms + intent.ttl_ms))}</li>`),
+      ...(runtime.retry?.remaining_ms == null ? [] : [`<li>Retry ${formatRemaining(runtime.retry.remaining_ms)}</li>`]),
+      ...(runtime.transition_suppressed && runtime.transition_suppressed_until_ms != null ? [`<li>Transition grace ends at ${escapeHtml(formatMsTimestamp(runtime.transition_suppressed_until_ms))}</li>`] : []),
+    ];
+    return `<details class="device-target" data-key="device-target:${escapeHtml(id)}">
+      <summary data-focus-key="device-summary:${escapeHtml(id)}"><strong>${escapeHtml(title)}</strong>
+        <span class="muted">${title === id ? "" : `${escapeHtml(id)} · `}${escapeHtml(actual)}${manual ? " · Manual control" : ""}</span>
+      </summary>
+      ${renderDetailValues([["Actual", actual], ["Desired", desired == null ? (this._world ? "No active desired state reported" : "Unavailable") : formatValue(desired)]])}
+      ${projection?.plan_match && desired != null ? `<p>${{match: "Matches the service plan", mismatch: "Differs from the service plan"}[projection.plan_match] || "Match unconfirmed"}</p>` : ""}
+      ${manual ? `<p><strong>Manual override</strong> · ${escapeHtml(manual.resume === "until_vacant" ? `Until ${manual.vacancy_entity} is vacant for ${manual.vacancy_for_ms / 1000}s` : manual.resume === "activation" ? "Until dismissed activations end" : manual.remaining_ms == null ? "Until resumed" : `Expires ${formatRemaining(manual.remaining_ms)}`)}${manual.fields?.length ? ` · ${escapeHtml(manual.fields.join(", "))}` : ""}</p>` : ""}
+      ${projection?.dismissed_rule_ids?.length ? `<p>Dismissed: ${projection.dismissed_rule_ids.map(ruleId => this._ruleLink(ruleId)).join(", ")}</p>` : ""}
+      ${fields ? `<h3>Contributors by field</h3><ul class="evidence-list">${fields}</ul>` : target.record?.rule_id ? `<p>Contributor: ${this._ruleLink(target.record.rule_id)}</p>` : ""}
+      ${rules.length ? `<h3>Rules for this target</h3><ul class="evidence-list">${rules.map(rule => {
+        const phase = rule.targetStatus;
+        const status = phase?.state === "dismissed" ? "Dismissed"
+          : phase?.state === "inactive" && this._ruleIsActive(phase) ? "Inactive on this target"
+          : phase ? classifyRulePhase({ ...phase, statusKnown: true }).text : rule.phaseText;
+        const wait = phase ? phase.for_remaining_ms : rule.for_remaining_ms;
+        const hold = phase ? phase.hold_after : rule.hold_after;
+        const suppliesField = [...contributing].some(id => id === rule.id || id.startsWith(`${rule.id}:`));
+        return `<li><span>${this._ruleLink(rule.id)} · ${escapeHtml(status || "Status unavailable")}${suppliesField ? " · Contributing" : ""}${wait == null ? "" : ` · Starts ${formatRemaining(wait)} if conditions hold`}${hold?.remaining_ms == null ? "" : ` · Hold ends ${formatRemaining(hold.remaining_ms)}`}</span></li>`;
+      }).join("")}</ul>` : ""}
+      ${timers.length ? `<h3>Timers</h3><ul class="evidence-list">${timers.join("")}</ul>` : ""}
+      ${id.includes(".") ? `<button class="link-button" data-action="open-entity" data-entity-id="${escapeHtml(id)}" data-focus-key="device-ha:${escapeHtml(id)}">Open in Home Assistant</button>` : ""}
+    </details>`;
   }
 
   _renderAlertWorkspace() {
@@ -1289,7 +1356,7 @@ class IntentionalPanel extends HTMLElement {
       ${matching.length && rule.targets.length > 1 ? `<details class="rule-disclosure" data-key="${matchingKey}" data-focus-key="${matchingKey}"><summary data-focus-key="${matchingKey}:summary">${matching.length} matching device${matching.length === 1 ? "" : "s"}</summary>${targetRows(matching)}</details>` : ""}
       ${this._renderCompetingRules(rule)}`;
     return `<article class="detail card rule-detail" data-key="rule-detail:${escapeHtml(rule.id)}">
-      <button class="secondary back rule-detail-back" data-action="back">All rules</button>
+      <button class="secondary back rule-detail-back" data-action="back">${this._deviceReturn ? "Back to devices" : "All rules"}</button>
       <div class="rule-detail-heading">${deviceIcon(rule.targets.length === 1 ? rule.targets[0].id : "")}<h1 data-focus-key="rule-detail-title" tabindex="-1">${escapeHtml(heading)}</h1></div>
       ${this._worldError ? `<div class="warning-box" role="status">${this._world ? "Live status unavailable. Showing the last snapshot." : "Live status unavailable."} <button class="secondary" data-action="refresh-world">Retry live status</button></div>` : ""}
       <p class="rule-status" data-tone="${tone}" role="status">${escapeHtml(this._ruleSummary(rule, { includeActual: true }))}</p>
@@ -1957,6 +2024,7 @@ class IntentionalPanel extends HTMLElement {
     if (this._workspace === "alert") return this._renderAlertWorkspace();
     if (this._workspace === "policy") return this._renderPolicyWorkspace();
     if (this._screen === "overview") return this._renderOverview();
+    if (this._screen === "devices") return this._renderDevices();
     if (this._screen === "detail") return this._renderRuleDetail();
     if (this._screen === "review") return this._renderReview();
     return this._renderDraft(preserveEditor);
@@ -1979,14 +2047,14 @@ class IntentionalPanel extends HTMLElement {
               ${[["intent", "Rules"], ["alert", "Alerts"], ["policy", "Alert policy"]].map(([key, label]) => `<button data-action="switch-workspace" data-workspace="${key}" ${this._workspace === key ? 'class="selected" aria-current="page"' : ""}>${label}</button>`).join("")}
             </nav>`}
           <div class="sr-status" aria-live="polite">${escapeHtml(this._workspace === "policy" ? this._policyStage : this._stage)}${this._busy || this._alertsBusy || this._policyBusy ? ", loading" : ""}</div>${this._workspace === "intent" && this._error ? `<div class="banner" role="alert">${escapeHtml(this._error)}</div>` : ""}
-          ${this._workspace === "intent" && this._dirty && ["overview", "detail"].includes(this._screen) ? `<div class="draft-notice">Unsaved changes <button class="secondary" data-action="continue-draft">Continue editing</button></div>` : ""}
+          ${this._workspace === "intent" && this._dirty && ["overview", "detail", "devices"].includes(this._screen) ? `<div class="draft-notice">Unsaved changes <button class="secondary" data-action="continue-draft">Continue editing</button></div>` : ""}
           </div>
           ${this._renderWorkspace(preserveEditor)}
           ${this._workspace === "intent" && this._screen === "overview" ? `<details class="about" data-key="about"><summary>Panel information</summary><p>${escapeHtml(version)} · generation ${escapeHtml(generation)}</p></details>` : ""}
        </main>
     `;
     // A background world refresh often changes only counters that are not on this screen.
-    const readOnly = this._workspace === "intent" && ["overview", "detail"].includes(this._screen);
+    const readOnly = this._workspace === "intent" && ["overview", "detail", "devices"].includes(this._screen);
     if (readOnly && sameView && this._lastReadOnlyHtml === html) return;
     this._lastReadOnlyHtml = readOnly ? html : null;
     const viewState = sameView ? captureViewState(this.shadowRoot) : null;
@@ -2023,6 +2091,7 @@ class IntentionalPanel extends HTMLElement {
   _bindEvents(preserveEditor = false) {
     this._bindEntityPicker(preserveEditor);
     const listen = (node, event, callback) => { if (node) node[`on${event}`] = callback; };
+    listen(this.shadowRoot.querySelector("#device-search"), "input", event => { this._deviceSearch = event.target.value; this._render(); });
     listen(this.shadowRoot.querySelector('[data-rule-search]'), "input", event => { this._ruleSearch = event.target.value; this._render(); });
     listen(this.shadowRoot.querySelector('[data-rule-phase]'), "change", event => { this._rulePhaseFilter = event.target.value; this._render(); });
     listen(this.shadowRoot.querySelector('[data-rule-group]'), "change", event => { this._ruleGroupFilter = event.target.value; this._render(); });
@@ -2070,10 +2139,45 @@ class IntentionalPanel extends HTMLElement {
           expanded: new Map([...this.shadowRoot.querySelectorAll(".overview details[data-key]")].map(node => [node.dataset.key, node.open])),
         };
       }
-      this._selectRule(button.dataset.ruleId);
+      if (this._screen === "devices") {
+        const saved = this._captureDeviceNavigation(button);
+        this._selectRule(button.dataset.ruleId, { render: false });
+        if (this._screen === "detail") {
+          this._deviceReturn = saved;
+          this._render();
+        }
+      } else {
+        this._selectRule(button.dataset.ruleId);
+      }
     }));
     this.shadowRoot.querySelectorAll("[data-rollback]").forEach((button) => listen(button, "click", () => this._reviewRollback(button.dataset.rollback)));
     listen(this.shadowRoot.querySelector("[data-migration-select]"), "change", (event) => this._inspectMigration(event.target.value));
+  }
+
+  _captureDeviceNavigation(button) {
+    const scope = button.closest("details") || this.shadowRoot;
+    const links = [...scope.querySelectorAll("button[data-rule-id]")];
+    return {
+      view: captureViewState(this.shadowRoot),
+      expanded: new Map([...this.shadowRoot.querySelectorAll("details[data-key]")].map(node => [node.dataset.key, node.open])),
+      target: button.closest("details")?.dataset.key,
+      ruleId: button.dataset.ruleId,
+      occurrence: links.filter(link => link.dataset.ruleId === button.dataset.ruleId).indexOf(button),
+    };
+  }
+
+  _restoreDeviceNavigation(saved) {
+    if (!saved) return;
+    for (const node of this.shadowRoot.querySelectorAll("details[data-key]")) {
+      if (saved.expanded.has(node.dataset.key)) node.open = saved.expanded.get(node.dataset.key);
+    }
+    const target = saved.target && this.shadowRoot.querySelector(`details[data-key="${selectorEscape(saved.target)}"]`);
+    if (saved.target) {
+      const links = target ? [...target.querySelectorAll("button[data-rule-id]")].filter(button => button.dataset.ruleId === saved.ruleId) : [];
+      const focus = links[saved.occurrence] || target?.querySelector("summary") || this.shadowRoot.querySelector("#device-search");
+      focus?.focus({ preventScroll: true });
+    }
+    restoreViewState(this.shadowRoot, saved.view);
   }
 
   _onFormInput(event) {
@@ -2167,6 +2271,7 @@ class IntentionalPanel extends HTMLElement {
       return;
     }
     if (action === "open-alert-rule") {
+      this._deviceReturn = null;
       this._workspace = "intent";
       this._selectRule(button.dataset.ruleId);
       return;
@@ -2220,6 +2325,27 @@ class IntentionalPanel extends HTMLElement {
       this._render();
     }
     if (action === "continue-draft") { this._screen = "edit"; this._render(); }
+    if (action === "show-devices") {
+      this._devicesOverviewReturn = this._captureDeviceNavigation(button);
+      this._screen = "devices";
+      this._render();
+      return;
+    }
+    if (action === "devices-overview") {
+      this._screen = "overview";
+      this._render();
+      this._restoreDeviceNavigation(this._devicesOverviewReturn);
+      this._devicesOverviewReturn = null;
+      return;
+    }
+    if (action === "back" && this._deviceReturn) {
+      const saved = this._deviceReturn;
+      this._deviceReturn = null;
+      this._screen = "devices";
+      this._render();
+      this._restoreDeviceNavigation(saved);
+      return;
+    }
     if (action === "back") {
       this._screen = "overview";
       this._render();
@@ -3235,6 +3361,59 @@ function buildRuleViewModels(rules, world, states) {
   });
 }
 
+function buildDeviceGroups(world, rules, hass, search) {
+  const { states = {}, entities = {}, devices = {}, areas = {} } = hass;
+  const targets = new Map();
+  const getTarget = id => {
+    if (!targets.has(id)) targets.set(id, { id, rules: [], intents: [] });
+    return targets.get(id);
+  };
+  for (const projection of world.targets || []) getTarget(projection.target).projection = projection;
+  for (const record of world.desired_records || []) getTarget(record.target).record = record;
+  for (const rule of rules) {
+    for (const { id } of rule.targets) getTarget(id).rules.push(rule);
+  }
+  for (const rule of world.authored_rules || []) {
+    const id = rule.rule_id || rule.id;
+    for (const target of rule.targets || []) {
+      const entry = getTarget(target);
+      if (!entry.rules.some(item => item.id === id)) {
+        entry.rules.push({ ...rule, id, phaseText: classifyRulePhase({ ...rule, statusKnown: true }).text });
+      }
+    }
+  }
+  for (const intent of world.lifecycle?.intents || []) targets.get(intent.target)?.intents.push(intent);
+
+  const terms = search.trim().toLocaleLowerCase().split(/\s+/).filter(Boolean);
+  const groups = new Map();
+  for (const target of targets.values()) {
+    const { id, projection } = target;
+    const entity = entities[id];
+    const state = states[id];
+    const device = devices[entity?.device_id];
+    const key = entity?.device_id ? `device:${entity.device_id}` : `entity:${id}`;
+    const deviceName = device?.name_by_user || device?.name;
+    const areaId = entity?.area_id || device?.area_id;
+    const area = areas[areaId]?.name || areaId;
+    target.title = state?.attributes?.friendly_name || entity?.name || entity?.original_name || id;
+    target.actual = state || projection?.actual || target.record?.actual;
+    const phaseById = new Map((projection?.rules || []).map(rule => [rule.authored_rule_id || rule.rule_id, rule]));
+    target.rules = target.rules.map(rule => ({ ...rule, targetStatus: phaseById.get(rule.id) }));
+    for (const [id, phase] of phaseById) {
+      if (!target.rules.some(rule => rule.id === id)) target.rules.push({ id, targetStatus: phase });
+    }
+    const haystack = [id, target.title, deviceName, device?.name, device?.model, area, areas[device?.area_id]?.name].join(" ").toLocaleLowerCase();
+    if (!terms.every(term => haystack.includes(term))) continue;
+    if (!groups.has(key)) {
+      const deviceArea = areas[device?.area_id]?.name || device?.area_id;
+      groups.set(key, { key, name: deviceName || (entity?.device_id ? "Unnamed device" : target.title), area: entity?.device_id ? deviceArea : area, targets: [] });
+    }
+    groups.get(key).targets.push(target);
+  }
+  for (const group of groups.values()) group.targets.sort((a, b) => a.title.localeCompare(b.title) || a.id.localeCompare(b.id));
+  return [...groups.values()].sort((a, b) => a.name.localeCompare(b.name) || a.key.localeCompare(b.key));
+}
+
 function deviceIcon(entity) {
   const path = entity?.startsWith("light.") ? "M9 18h6m-5 3h4M9 15c0-3-4-3-4-7a7 7 0 0 1 14 0c0 4-4 4-4 7Z"
     : entity?.startsWith("camera.") ? "M3 6h12v12H3zM15 10l6-3v10l-6-3"
@@ -3502,6 +3681,15 @@ const styles = `
   .history-item { padding: 10px 0; border-bottom: 1px solid var(--divider-color); }
   .history-item span { display: block; color: var(--secondary-text-color); font-size: 12px; }
   .empty-state { min-height: 320px; display: grid; place-content: center; text-align: center; }
+  .device-entry { margin-bottom: 12px; }
+  .device-explorer > h1 { margin-block: 12px; }
+  .device-explorer > label { display: block; font-weight: 600; }
+  .device-explorer > input { width: min(100%, 32rem); margin-block: 4px 12px; }
+  .device-group { margin-block: 10px; }
+  .device-target { border-top: 1px solid var(--divider-color); padding-block: 8px; }
+  .device-target > summary { cursor: pointer; min-height: 44px; align-content: center; }
+  .device-target > summary span { display: inline-block; margin-inline-start: 4px; }
+  .device-target > h3 { margin-top: 12px; }
   .overview { max-width: 920px; margin: auto; } .ledger-head { padding: 12px 16px; border-radius: 10px; margin-bottom: 18px; background: var(--card-background-color); }
   .loading-placeholder { padding: 24px; border-radius: 12px; margin-bottom: 18px; background: var(--secondary-background-color); color: var(--secondary-text-color); }
   .workspace { max-width: 1000px; margin: auto; display: flex; flex-direction: column; gap: 14px; }
