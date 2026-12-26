@@ -1,0 +1,30 @@
+# Export evidence for one light
+
+From the repository on your desktop, set `HASS_URL` to your Home Assistant
+HTTPS origin and provide an HA admin bearer token privately through
+`HASS_TOKEN`. Use a certificate trusted by Python. The decision-log endpoint
+requires admin access. The exporter makes two GET requests and follows no redirects.
+
+```sh
+PYTHONPATH=src:. python -m tools.preference_export \
+  --target light.office --hours 72 --timezone Europe/Berlin
+```
+
+Choose one light, 1–168 whole hours and the IANA timezone configured in Home
+Assistant. The capture ends at the desktop's current UTC time rounded down to
+a millisecond. Keep the desktop and HA clocks synchronized. Recorder must
+include the light and its attribute changes. The export needs a starting
+snapshot and refuses a decision-log response at the result limit or a capture
+that exceeds replay limits. Retry with fewer hours if the response is too large.
+
+A successful run creates a private `preference-export-*` directory in the
+current directory and prints an exact command for the offline learner. Run
+that command when ready to review the evidence. The two JSON files contain
+the selected light's state and brightness timeline and the event timestamps,
+target, source, kind and withdrawal flags. They can reveal household activity.
+
+Recorder purges, decision-log eviction and HA restarts can leave gaps even
+when the export succeeds. The available endpoints expose no coverage watermark
+for the selected light. Use a period you expect both sources to cover. See
+[offline preference review](preference-learning.md) for what the learner checks
+and when it abstains.

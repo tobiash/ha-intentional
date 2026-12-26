@@ -6,6 +6,9 @@ network access, background job, or stored learning state.
 
 ## Prepare exports
 
+For a recent window for one light, use the [desktop exporter](preference-export.md).
+Use the manual steps below for local files, multiple lights or optional context.
+
 - Save the admin [decision-log response](decision-log.md) for each selected
   light. Filter with `target=light.office`, `since_ms` and `until_ms` in UTC
   Unix milliseconds, and `limit=500`. Split a range if its response reaches the
