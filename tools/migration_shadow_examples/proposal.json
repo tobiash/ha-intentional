@@ -1,0 +1,32 @@
+{
+  "source_entity_id": "automation.hall_lights",
+  "source_fingerprint": "sha256:d43343aafd1b02726b960ef9c2f0c484ac7a21109d0030bbb340c624a313fe62",
+  "source_mutated": false,
+  "supported": true,
+  "diagnostics": [
+    {
+      "code": "edge_to_level",
+      "severity": "warning",
+      "message": "HA triggers are edges; the proposed Rule uses a durable level situation."
+    },
+    {
+      "code": "intent_withdrawal",
+      "severity": "warning",
+      "message": "When the situation stops matching, the Intent withdraws; the source automation does not undo its action."
+    }
+  ],
+  "yaml": "- id: migrate-hall-lights\n  reason: Migrated proposal from automation.hall_lights; source remains unchanged\n  while:\n    binary_sensor.hall: 'on'\n  intent:\n    light.hall:\n      state: 'on'\n",
+  "rule_count": 1,
+  "starter_timeline": [
+    {
+      "states": {
+        "binary_sensor.hall.state": "__not_on"
+      }
+    },
+    {
+      "states": {
+        "binary_sensor.hall.state": "on"
+      }
+    }
+  ]
+}
