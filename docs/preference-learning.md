@@ -26,7 +26,7 @@ network access, background job, or stored learning state.
 
 Convert a local Recorder export, then analyze the resulting timeline. Use the
 exact same offset-bearing start and the Home Assistant timezone in both
-commands. Capture starts must be aligned to milliseconds. Each capture spans
+commands. The learner checks recorded clock values when present. Capture starts must be aligned to milliseconds. Each capture spans
 up to seven days. Repeat `--capture START TIMELINE` for disjoint exports.
 
 ```sh
@@ -48,7 +48,7 @@ The tool looks for a single on-to-on brightness decrease of at least 26
 native levels, within three seconds on either side of an Intentional
 `manual_override` record. It checks recorded values from 10 seconds before
 through 15 seconds after the event. Missing values, noisy transitions, competing
-decision-log activity, or multiple overrides within 30 minutes can block the
+decision-log activity, same-millisecond snapshots, or multiple overrides within 30 minutes can block the
 affected bucket. A selected context must match throughout the window. Records
 outside complete capture windows are excluded and counted.
 

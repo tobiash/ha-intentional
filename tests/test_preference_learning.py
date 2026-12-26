@@ -99,7 +99,7 @@ def exports(*, end_levels=(80, 83, 85), issue=None):
 )
 def test_abstains(issue, levels):
     start, events, timeline = exports(end_levels=levels, issue=issue)
-    capture = learning.Capture(learning.start_ms(start), timeline, {LIGHT, CONTEXT})
+    capture = learning.Capture(learning.start_ms(start), timeline, {LIGHT, CONTEXT}, ZONE)
     context = (CONTEXT, "on")
     results = learning.analyze(events, [capture], {LIGHT}, ZONE, context)
     report, draft = learning.review({LIGHT}, *results, ZONE, context)
@@ -135,6 +135,11 @@ async def test_cli_roundtrip(tmp_path):
     assert "34%" in completed.stderr
     assert "21:00–00:00" in completed.stderr
     assert "light.other" not in completed.stderr + completed.stdout
+    invocation[invocation.index("--timezone") + 1] = "UTC"
+    mismatch = subprocess.run(invocation, check=False, capture_output=True, text=True)
+    assert mismatch.returncode == 2
+    assert "Capture clock disagrees with START and --timezone" in mismatch.stderr
+    assert mismatch.stdout == ""
     document = json.loads(completed.stdout)
     document["rules"].append(
         {
@@ -162,7 +167,7 @@ def test_requires_offset_and_disjoint_captures():
     with pytest.raises(ValueError, match="requires an offset"):
         learning.start_ms("2026-01-15T20:55:00")
     start, events, timeline = exports()
-    capture = learning.Capture(learning.start_ms(start), timeline, {LIGHT})
+    capture = learning.Capture(learning.start_ms(start), timeline, {LIGHT}, ZONE)
     with pytest.raises(ValueError, match="must not overlap"):
         learning.analyze(events, [capture, capture], {LIGHT}, ZONE, None)
 
@@ -178,12 +183,13 @@ def test_three_sessions_on_a_single_local_date_do_not_qualify():
             first + hour * 60 * learning.MINUTE,
             {
                 "timeline": [
-                    {**steps[2 * hour], "advance_ms": 0},
-                    steps[2 * hour + 1],
+                    {"actual": steps[2 * hour]["actual"], "advance_ms": 0},
+                    {"actual": steps[2 * hour + 1]["actual"], "advance_ms": 600000},
                     {"advance_ms": learning.MINUTE, "actual": {}},
                 ]
             },
             {LIGHT},
+            ZoneInfo("UTC"),
         )
         for hour in range(3)
     ]
@@ -196,3 +202,35 @@ def test_three_sessions_on_a_single_local_date_do_not_qualify():
     report, draft = learning.review({LIGHT}, *results, zone, None)
     assert "3 qualifying sessions on 1 day" in report
     assert draft["rules"] == []
+
+
+def test_submillisecond_capture_collisions_only_block_affected_evidence():
+    start = replay_capture.instant("2026-01-15T20:55:00Z")
+    change = start + timedelta(minutes=10)
+    history = [
+        {
+            "entity_id": LIGHT,
+            "state": "on",
+            "last_updated": at.isoformat(),
+            "attributes": {"brightness": level},
+        }
+        for at, level in [
+            (start, 180),
+            (change + timedelta(microseconds=1), 95),
+            (change + timedelta(microseconds=900), 82),
+            (change + timedelta(hours=1, minutes=-1), 180),
+            (change + timedelta(hours=1), 82),
+        ]
+    ]
+    timeline, _ = replay_capture.capture(
+        [history],
+        {LIGHT: {"brightness"}},
+        start,
+        change + timedelta(hours=1, minutes=1),
+        ZONE,
+    )
+    assert [step["advance_ms"] for step in timeline["timeline"]][:3] == [0, 600000, 0]
+    capture = learning.Capture(learning.start_ms(start.isoformat()), timeline, {LIGHT}, ZONE)
+    at = learning.start_ms(change.isoformat())
+    assert learning.evidence(capture, LIGHT, at, None) == ("missing or invalid brightness", None)
+    assert learning.evidence(capture, LIGHT, at + 60 * learning.MINUTE, None) == (None, (180, 82))

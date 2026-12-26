@@ -40,7 +40,7 @@ def start_ms(value):
 
 
 class Capture:
-    def __init__(self, start, document, entities):
+    def __init__(self, start, document, entities, zone):
         steps = document.get("timeline") if isinstance(document, dict) else None
         if not isinstance(steps, list) or len(steps) < 2:
             raise ValueError("Expected replay_capture timeline with both boundary steps.")
@@ -53,13 +53,20 @@ class Capture:
             if type(advance) is not int or advance < 0 or (index == 0 and advance != 0):
                 raise ValueError("Invalid timeline advance_ms or missing zero-time baseline.")
             at += advance
+            if "time_of_day" in step:
+                local = (EPOCH + timedelta(milliseconds=at)).astimezone(zone)
+                if step["time_of_day"] != local.strftime("%H:%M"):
+                    raise ValueError("Capture clock disagrees with START and --timezone.")
             actual = step.get("actual")
             if not isinstance(actual, dict) or at - start > 7 * DAY:
                 raise ValueError("Expected actual snapshots and a capture of at most seven days.")
             for entity in entities.intersection(actual):
                 times = self.times[entity]
                 if times and times[-1] == at:
-                    raise ValueError("Selected entity has multiple snapshots at one millisecond.")
+                    # Replay capture floors timestamps to milliseconds. The
+                    # collided snapshot is ambiguous until a clean update.
+                    self.samples[entity][-1] = None
+                    continue
                 times.append(at)
                 self.samples[entity].append(actual[entity])
         if at <= start:
@@ -299,7 +306,8 @@ def main():
     try:
         zone = ZoneInfo(args.timezone)
         captures = [
-            Capture(start_ms(start), read_json(path), entities) for start, path in args.capture
+            Capture(start_ms(start), read_json(path), entities, zone)
+            for start, path in args.capture
         ]
         buckets, rejected, blocked = analyze(
             read_json(args.events), captures, targets, zone, context
