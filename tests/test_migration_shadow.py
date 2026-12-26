@@ -148,3 +148,30 @@ async def test_absolute_brightness_uses_recorded_attribute(history):
         "divergence": 1,
         "missing_observation": 1,
     }
+
+
+@pytest.mark.parametrize(
+    "trigger",
+    [
+        {"trigger": "state", "to": "on", "from": "idle"},
+        {"trigger": "state", "to": "on", "not_from": "off"},
+        {"trigger": "state", "to": "on", "not_to": ["unavailable", "unknown"]},
+        {"trigger": "state", "to": "on", "enabled": False},
+        {"trigger": "numeric_state", "above": 5, "value_template": "5"},
+        {"trigger": "numeric_state", "above": 5, "attribute": "brightness"},
+    ],
+)
+async def test_shadow_refuses_trigger_options_that_converter_cannot_preserve(history, trigger):
+    proposal = convert_automation(
+        {
+            "triggers": [{"entity_id": "binary_sensor.hall", **trigger}],
+            "actions": [{"action": "light.turn_on", "target": {"entity_id": "light.hall"}}],
+        },
+        source_entity_id="automation.hall_lights",
+    )
+    assert proposal["supported"] is False
+    assert proposal["yaml"] == ""
+    assert proposal["starter_timeline"] == []
+    assert "Unsupported trigger options" in proposal["diagnostics"][0]["message"]
+    with pytest.raises(ReplayInputError, match="unsupported"):
+        await shadow(proposal, replay(history)[0])

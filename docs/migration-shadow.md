@@ -61,3 +61,10 @@ the proposal can all affect the result. The shadow models the proposed level
 while active and ignores inactive target changes and withdrawal effects. It
 runs entirely on files, leaves automations enabled and unchanged, and provides
 no migration approval.
+
+Regenerate saved proposals with a converter that rejects unsupported trigger
+options before comparing them. Older exports may have silently dropped edge
+filters such as `not_from` and `not_to`, per-trigger enablement, or a numeric
+`value_template`. The response contains a source fingerprint but omits the
+source trigger options, so the shadow tool cannot identify affected older
+exports. Treat their comparison results as unverified.

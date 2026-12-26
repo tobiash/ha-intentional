@@ -103,38 +103,41 @@ def _convert_trigger(trigger: Any) -> tuple[dict[str, Any], str | None, dict[str
     if not isinstance(trigger, dict):
         raise ValueError("Each trigger must be a mapping")
     platform = trigger.get("platform", trigger.get("trigger"))
-    if "attribute" in trigger:
-        raise ValueError("Attribute state and numeric_state triggers are not supported")
+    if platform not in ("state", "numeric_state"):
+        raise ValueError(f"Trigger platform {platform!r} is not supported")
+    common = {"platform", "trigger", "entity_id", "for", "id"}
+    platform_fields = {"to"} if platform == "state" else {"above", "below"}
+    if ("platform" in trigger and "trigger" in trigger) or set(trigger) - (common | platform_fields):
+        raise ValueError(
+            "Unsupported trigger options (including edge filters, attributes, templates, "
+            "and per-trigger enablement)"
+        )
     entities = _entity_ids(trigger.get("entity_id"))
     if len(entities) != 1:
         raise ValueError("Triggers require exactly one explicit entity_id")
     entity = entities[0]
     after = _duration(trigger.get("for"))
     if platform == "state":
-        if "from" in trigger:
-            raise ValueError("State triggers with `from` are not supported")
         if "to" not in trigger or trigger["to"] is None or isinstance(trigger["to"], (dict, list)):
             raise ValueError("State triggers require an explicit literal `to`")
         value = trigger["to"]
-        initial = trigger.get("from", "__not_" + str(value))
+        initial = "__not_" + str(value)
         return {entity: value}, after, {f"{entity}.state": initial}, {f"{entity}.state": value}
-    if platform == "numeric_state":
-        above, below = trigger.get("above"), trigger.get("below")
-        if above is None and below is None:
-            raise ValueError("numeric_state requires literal above and/or below")
-        if any(not _literal_number(value) for value in (above, below) if value is not None):
-            raise ValueError("numeric_state thresholds must be literal numbers")
-        if above is not None and below is not None and float(above) >= float(below):
-            raise ValueError("numeric_state above must be lower than below")
-        comparison = {}
-        if above is not None:
-            comparison["gt"] = above
-        if below is not None:
-            comparison["lt"] = below
-        active = (float(above) + float(below)) / 2 if above is not None and below is not None else (float(above) + 1 if above is not None else float(below) - 1)
-        inactive = float(above) if above is not None else float(below)
-        return {entity: comparison}, after, {f"{entity}.state": inactive}, {f"{entity}.state": active}
-    raise ValueError(f"Trigger platform {platform!r} is not supported")
+    above, below = trigger.get("above"), trigger.get("below")
+    if above is None and below is None:
+        raise ValueError("numeric_state requires literal above and/or below")
+    if any(not _literal_number(value) for value in (above, below) if value is not None):
+        raise ValueError("numeric_state thresholds must be literal numbers")
+    if above is not None and below is not None and float(above) >= float(below):
+        raise ValueError("numeric_state above must be lower than below")
+    comparison = {}
+    if above is not None:
+        comparison["gt"] = above
+    if below is not None:
+        comparison["lt"] = below
+    active = (float(above) + float(below)) / 2 if above is not None and below is not None else (float(above) + 1 if above is not None else float(below) - 1)
+    inactive = float(above) if above is not None else float(below)
+    return {entity: comparison}, after, {f"{entity}.state": inactive}, {f"{entity}.state": active}
 
 
 def _convert_actions(value: Any) -> dict[str, dict[str, Any]]:
