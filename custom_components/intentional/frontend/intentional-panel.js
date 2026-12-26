@@ -4128,7 +4128,7 @@ const ACTIVITY_ACTIONS = new Map([
   ["service_applied", "Home Assistant accepted the service call"],
   ["service_failed", "Service call failed"],
   ["service_denied_target_policy", "Target policy blocked the service call"],
-  ["service_target_policy_recovered", "Target policy allowed service calls to resume"],
+  ["service_target_policy_recovered", "Service call policy denial cleared"],
   ["withdraw_skipped_target_policy", "Target policy skipped withdrawal"],
   ["withdraw_cancelled_user_change", "A user change cancelled withdrawal"],
 ]);
@@ -4136,7 +4136,7 @@ const ACTIVITY_WITHDRAWAL_ACTIONS = new Map([
   ["service_applied", "Home Assistant accepted the withdrawal call"],
   ["service_failed", "Withdrawal call failed"],
   ["service_denied_target_policy", "Target policy blocked withdrawal"],
-  ["service_target_policy_recovered", "Target policy allowed withdrawal to resume"],
+  ["service_target_policy_recovered", "Withdrawal policy denial cleared"],
 ]);
 const ACTIVITY_REASONS = new Map([
   ["observe_only", "Target policy allows observation only"],
@@ -4151,7 +4151,8 @@ function renderActivityEvent(event) {
   const withdrawal = event.withdraw === true;
   const action = (withdrawal ? ACTIVITY_WITHDRAWAL_ACTIONS.get(event.kind) : null)
     || ACTIVITY_ACTIONS.get(event.kind) || "Unrecognized activity";
-  const reason = ACTIVITY_REASONS.get(event.policy_code);
+  const reason = event.kind === "service_target_policy_recovered"
+    ? null : ACTIVITY_REASONS.get(event.policy_code);
   const source = event.source === "manual" ? "Manual control"
     : event.source === "rule" && event.rule_id ? `Rule ${event.rule_id}` : null;
   const cause = event.kind === "manual_override" || event.kind === "manual_cleared" ? ""

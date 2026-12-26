@@ -154,3 +154,17 @@ def test_navigation_between_activity_and_rule_inspection(page, devices):
     activity_entry.press("Enter")
     page.get_by_text("Manual override captured", exact=True).wait_for()
     assert page.evaluate("activityRequests.length") == 2
+
+
+def test_policy_recovery_describes_cleared_denial(page, devices):
+    page.evaluate("""() => {
+      const row = {timestamp_ms: Date.now(), kind: 'service_target_policy_recovered',
+        target: 'light.desk', policy_code: 'observe_only'};
+      window.activityResponse = () => ({capacity: 1024, persistent: false,
+        events: [row, {...row, withdraw: true}]});
+    }""")
+    page.get_by_role("button", name="All device activity").click()
+    page.get_by_text("Service call policy denial cleared", exact=True).wait_for()
+    assert page.get_by_text("Withdrawal policy denial cleared", exact=True).is_visible()
+    assert page.get_by_text("Target policy allows observation only", exact=False).count() == 0
+    assert page.get_by_text("resume", exact=False).count() == 0
