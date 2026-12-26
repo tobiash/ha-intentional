@@ -33,7 +33,7 @@ def _looks_like_presence_light_rule_without_stability(rule: Any) -> bool:
     ):
         return False
     set_payload = getattr(rule, "set", {}) or {}
-    if set_payload.get("state") not in {True, "on", "true", "True"}:
+    if set_payload.get("state") not in (True, "on", "true", "True"):
         return False
     when = str(getattr(rule, "when", "")).lower()
     return "presence" in when or "occupancy" in when or "motion" in when
