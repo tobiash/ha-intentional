@@ -816,6 +816,8 @@ class IntentionalPanel extends HTMLElement {
     this._selectedRuleContents = "";
     this._selectedRuleForm = null;
     this._dirty = false;
+    this._simulation = null;
+    this._simulationError = "";
     this._render();
   }
 
@@ -2105,7 +2107,12 @@ class IntentionalPanel extends HTMLElement {
       const { step, group, index, scenarioField } = input.dataset;
       const model = step === undefined ? this._scenarioSelectors : this._scenarioSteps[Number(step)];
       const row = group ? model[group][Number(index)] : step === undefined ? model[Number(index)] : model;
-      row[scenarioField] = input.type === "checkbox" ? input.checked : input.value;
+      if (scenarioField === "advance") {
+        // A malformed number can have the same empty value as an omitted advance.
+        row.advance = input.validity.badInput ? null : input.value;
+      } else {
+        row[scenarioField] = input.type === "checkbox" ? input.checked : input.value;
+      }
       this._clearScenarioFeedback();
     }));
     listen(this.shadowRoot.querySelector("[data-policy-yaml]"), "input", (event) => {
@@ -3400,7 +3407,7 @@ function buildSimulationScenario(steps, memberships) {
   const timeline = steps.map((step, index) => {
     const prefix = `Step ${index + 1}`;
     const advance = Number(step.advance);
-    if (!/^\d*$/.test(step.advance) || !Number.isSafeInteger(advance)) {
+    if (step.advance === null || !/^\d*$/.test(step.advance) || !Number.isSafeInteger(advance)) {
       throw new Error(`${prefix}: enter a non-negative whole number of milliseconds.`);
     }
     const result = {};
