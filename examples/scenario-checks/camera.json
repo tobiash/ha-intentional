@@ -1,0 +1,23 @@
+{
+  "initial": {"binary_sensor.home_occupied.state": "off"},
+  "actions": [
+    {"states": {"binary_sensor.home_occupied.state": "on"}},
+    {"states": {"binary_sensor.home_occupied.state": "off"}},
+    {"restart": true},
+    {"advance_ms": 1000}
+  ],
+  "depth": 3,
+  "invariants": [
+    {
+      "id": "camera-off-when-occupied",
+      "when": {"binary_sensor.home_occupied.state": "on"},
+      "target": "switch.indoor_camera",
+      "expect": {"field": "state", "equals": "off"}
+    },
+    {
+      "id": "camera-shadow-policy",
+      "target": "switch.indoor_camera",
+      "expect": {"source": "policy", "field": "dispatch", "equals": "shadow"}
+    }
+  ]
+}

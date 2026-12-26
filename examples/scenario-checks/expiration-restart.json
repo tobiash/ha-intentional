@@ -1,0 +1,19 @@
+{
+  "initial": {"binary_sensor.timer_request.state": "on"},
+  "actions": [{"advance_ms": 4999}, {"advance_ms": 1}, {"advance_ms": 5000}, {"restart": true}],
+  "depth": 2,
+  "invariants": [
+    {
+      "id": "intent-present-before-expiration",
+      "before_ms": 5000,
+      "target": "light.timer_example",
+      "expect": {"field": "state", "equals": "on"}
+    },
+    {
+      "id": "intent-absent-at-and-after-expiration",
+      "from_ms": 5000,
+      "target": "light.timer_example",
+      "expect": {"desired": "absent"}
+    }
+  ]
+}
