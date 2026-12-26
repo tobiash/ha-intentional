@@ -6,26 +6,23 @@ import json
 import re
 import sys
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta
 from decimal import Decimal
 from itertools import combinations
 from pathlib import Path
 
 if __package__:
     from .entity_ids import valid_entity_id
+    from .offset_timestamps import parse_utc_timestamp
 else:
     from entity_ids import valid_entity_id
+    from offset_timestamps import parse_utc_timestamp
 
 MAX_SLOTS = 48
 MAX_LOADS = 8
 MAX_STEPS = 250_000
 MAX_BYTES = 64 * 1024
 MICRO = 1_000_000
-CLOCK_TIMESTAMP = re.compile(
-    r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}"
-    r"(?::[0-9]{2}(?:\.[0-9]{1,6})?)?(?:Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])"
-)
-# Match Home Assistant's slug grammar and maximum state entity ID length offline.
 
 
 class PlanningError(ValueError):
@@ -90,16 +87,12 @@ def parse_problem(value):
     minutes = integer(data["slot_minutes"], 1, 60, "slot_minutes")
     slot_data = array(data["slots"], MAX_SLOTS, "slots")
     try:
-        timestamp = data["start"]
-        if not isinstance(timestamp, str) or not CLOCK_TIMESTAMP.fullmatch(timestamp):
-            raise ValueError
-        start = datetime.fromisoformat(timestamp)
-        start = start.astimezone(UTC)
+        start = parse_utc_timestamp(data["start"])
         start + timedelta(minutes=len(slot_data) * minutes)
-    except (TypeError, ValueError, OverflowError) as exc:
+    except (ValueError, OverflowError):
         raise PlanningError(
             "start must be an ISO 8601 timestamp with a UTC offset and room for the horizon"
-        ) from exc
+        ) from None
     currency = data["currency"]
     if not isinstance(currency, str) or not re.fullmatch(r"[A-Z]{3}", currency):
         raise PlanningError("currency must be a three-letter uppercase code")

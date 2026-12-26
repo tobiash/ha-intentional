@@ -11,8 +11,10 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 if __package__:
     from .entity_ids import valid_entity_id
+    from .offset_timestamps import parse_utc_timestamp
 else:
     from entity_ids import valid_entity_id
+    from offset_timestamps import parse_utc_timestamp
 
 EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 SECOND = 1000
@@ -32,12 +34,7 @@ def read_json(path):
 
 
 def start_ms(value):
-    try:
-        instant = datetime.fromisoformat(value)
-    except ValueError:
-        raise ValueError("Invalid capture start timestamp.") from None
-    if instant.utcoffset() is None or instant.microsecond % 1000:
-        raise ValueError("Capture start requires an offset and millisecond precision.")
+    instant = parse_utc_timestamp(value, milliseconds=True)
     return (instant - EPOCH) // timedelta(milliseconds=1)
 
 
@@ -73,6 +70,8 @@ class Capture:
                 self.samples[entity].append(actual[entity])
         if at <= start:
             raise ValueError("Capture duration must be positive.")
+        # Check the final instant even when snapshots omit the local clock.
+        EPOCH + timedelta(milliseconds=at)
         self.end = at
 
     def window(self, entity, left, right):

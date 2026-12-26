@@ -19,6 +19,11 @@ from intentional.simulation import simulate_timeline, validate_simulation_input
 from intentional.when_parser import Comparison, EntityRef, LogicalOp, parse_when
 from intentional.yaml_loader import load_rules_from_string
 
+if __package__:
+    from .offset_timestamps import parse_utc_timestamp
+else:
+    from offset_timestamps import parse_utc_timestamp
+
 MAX_CAPTURE_BYTES = 8 * 1024 * 1024
 MAX_YAML_BYTES = 128 * 1024
 MAX_YAML_TOKENS = 8_000
@@ -117,13 +122,11 @@ def load_engine(path: Path, start_ms: int) -> Engine:
 def start_milliseconds(start: str | None) -> int:
     if start is None:
         return 0
-    instant = datetime.fromisoformat(start)
-    if instant.utcoffset() is None:
-        raise ReplayInputError("start needs a timezone offset")
-    elapsed = instant - EPOCH
-    if elapsed.microseconds % 1000:
-        raise ReplayInputError("start must be aligned to milliseconds")
-    return elapsed // timedelta(milliseconds=1)
+    try:
+        instant = parse_utc_timestamp(start, milliseconds=True)
+    except ValueError as exc:
+        raise ReplayInputError(str(exc)) from None
+    return (instant - EPOCH) // timedelta(milliseconds=1)
 
 
 def parse_request(request: Any) -> tuple[list[dict[str, Any]], dict[str, Any]]:
