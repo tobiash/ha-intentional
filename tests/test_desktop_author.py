@@ -2,6 +2,7 @@ import json
 
 import pytest
 
+from intentional.yaml_loader import load_rules_from_string
 from tools.desktop_author import main
 
 
@@ -126,3 +127,33 @@ def test_rejects_ambiguous_or_unknown_names(allowlist, capsys, name):
     captured = capsys.readouterr()
     assert captured.out == ""
     assert "private_secret" not in captured.err
+
+
+@pytest.mark.parametrize("entity", ["light._office", "light.office_", "binary_sensor.front__door"])
+def test_rejects_invalid_ha_entity_ids(allowlist, capsys, entity):
+    entries = json.loads(allowlist.read_text())
+    entries[entity] = []
+    allowlist.write_text(json.dumps(entries))
+    assert main(["--allowlist", str(allowlist), "--export"]) == 2
+    assert "entity IDs" in capsys.readouterr().err
+
+
+def test_distinct_rules_for_same_light_can_be_combined(allowlist, capsys):
+    entries = json.loads(allowlist.read_text())
+    entries["binary_sensor.front_door"] = ["door"]
+    allowlist.write_text(json.dumps(entries))
+    requests = [
+        "turn office on when motion is on",
+        "turn office on when door is on",
+        "turn office on when motion is off",
+        "turn office off when motion is on",
+        "set office to 35% when motion is on",
+        "set office to 40% when motion is on",
+    ]
+    drafts = []
+    for command in [*requests, requests[0]]:
+        assert main(["--allowlist", str(allowlist), "--request", command]) == 0
+        drafts.append(json.loads(capsys.readouterr().out)["draft_yaml"])
+
+    assert drafts[0] == drafts[-1]
+    assert len(load_rules_from_string("".join(drafts[:-1]))) == len(requests)

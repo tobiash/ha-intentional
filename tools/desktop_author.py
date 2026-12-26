@@ -20,6 +20,8 @@ from intentional.yaml_loader import load_rules_from_string
 MAX_BYTES = 16_384
 DOMAINS = {"light": "light", "sensor": "binary_sensor"}
 STATES = ("on", "off")
+# Home Assistant's entity ID slug rules for the two fixed domains.
+OBJECT_ID = re.compile(r"(?!_|.*__)[\da-z_]{1,80}(?<!_)")
 GRAMMARS = (
     r"turn (?P<light>.+?) (?P<state>on|off) when (?P<sensor>.+?) is (?P<condition>on|off)",
     r"set (?P<light>.+?) to (?P<brightness>[0-9]{1,3})% when (?P<sensor>.+?) is (?P<condition>on|off)",
@@ -71,8 +73,8 @@ def load_allowlist(path: Path):
         raise InputError("allowlist must map 1–64 entity IDs to alias arrays")
     index: dict[str, dict[str, set[str]]] = {role: {} for role in DOMAINS}
     for entity, aliases in entries.items():
-        domain = entity.partition(".")[0]
-        if domain not in DOMAINS.values() or not re.fullmatch(r"[a-z_]+\.[a-z0-9_]{1,80}", entity):
+        domain, _, object_id = entity.partition(".")
+        if domain not in DOMAINS.values() or not OBJECT_ID.fullmatch(object_id):
             raise InputError("allowlist only accepts light and binary_sensor entity IDs")
         if not isinstance(aliases, list) or len(aliases) > 8:
             raise InputError("each entity must have an array of up to eight aliases")
@@ -173,10 +175,22 @@ async def preview(proposal):
     desired = {"state": proposal["state"]}
     if "brightness_pct" in proposal:
         desired["brightness_pct"] = proposal["brightness_pct"]
+    # Hyphens separate fields unambiguously because object IDs cannot contain them.
+    brightness = str(desired.get("brightness_pct", "default"))
+    rule_id = "-".join(
+        (
+            "desktop-light",
+            light.split(".", 1)[1],
+            sensor.split(".", 1)[1],
+            condition,
+            desired["state"],
+            brightness,
+        )
+    )
     draft = yaml.safe_dump(
         [
             {
-                "id": f"desktop-{light.replace('.', '-')}",
+                "id": rule_id,
                 "while": {sensor: condition},
                 "intent": {light: desired},
             }
