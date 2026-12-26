@@ -25,6 +25,13 @@ const EMPTY_RULE = () => ({
   alerts: [],
 });
 
+const RULE_RECIPES = {
+  motion: { name: "Motion lighting", trigger: "Motion or occupancy sensor", reason: "Light the room while occupied" },
+  darkness: { name: "Darkness threshold", trigger: "Illuminance sensor", reason: "Light the room below the illuminance threshold", amount: "Threshold (lx)", defaultAmount: 50, min: 1, max: null },
+  tv: { name: "TV brightness cap", trigger: "TV", reason: "Limit light brightness while the TV is on", amount: "Maximum brightness (%)", defaultAmount: 40, min: 1, max: 100 },
+};
+const DIMMABLE_COLOR_MODES = new Set(["brightness", "color_temp", "hs", "xy", "rgb", "rgbw", "rgbww", "white"]);
+
 class IntentionalPanel extends HTMLElement {
   constructor() {
     super();
@@ -793,7 +800,10 @@ class IntentionalPanel extends HTMLElement {
   _newRule() {
     if (this._dirty && !confirm("Discard unsaved editor changes?")) return;
     if (this._editorMode === "document" && this._document) this._contents = this._document.contents;
-    const nextNumber = this._uniqueRules().length + 1;
+    const ids = new Set(this._uniqueRules().map(rule => rule.id));
+    let nextNumber = ids.size + 1;
+    while (ids.has(`new-rule-${nextNumber}`)) nextNumber += 1;
+    this._recipeName = "motion";
     this._selectedRuleId = "__new__";
     this._screen = "edit";
     this._selectedRuleForm = EMPTY_RULE();
@@ -801,6 +811,7 @@ class IntentionalPanel extends HTMLElement {
     this._selectedRuleForm.enabled = false;
     this._selectedRuleForm.reason = "Describe why this rule exists";
     this._selectedRuleContents = stringifyRule(this._selectedRuleForm);
+    this._recipeBaseline = this._selectedRuleContents;
     this._editorMode = "visual";
     this._visualModeError = "";
     this._formEdited = true;
@@ -809,6 +820,82 @@ class IntentionalPanel extends HTMLElement {
     this._preview = null;
     this._simulation = null;
     this._render();
+  }
+
+  _recipeChoices(name, role) {
+    const { states = {}, entities = {} } = this._hass || {};
+    return this._entityChoices().filter(({ id }) => {
+      const { state, attributes = {} } = states[id];
+      if (!/^[a-z0-9_]+\.[a-z0-9_]+$/.test(id) || ["unknown", "unavailable"].includes(state)) return false;
+      const domain = id.split(".")[0];
+      const type = attributes.device_class || entities[id]?.device_class || entities[id]?.original_device_class;
+      if (role === "light") {
+        const modes = attributes.supported_color_modes;
+        return domain === "light" && (name !== "tv" ||
+          (Array.isArray(modes) && modes.some(mode => DIMMABLE_COLOR_MODES.has(mode))));
+      }
+      if (name === "motion") return domain === "binary_sensor" && ["motion", "occupancy"].includes(type);
+      if (name === "darkness") return domain === "sensor" && type === "illuminance" &&
+        attributes.unit_of_measurement === "lx" && String(state).trim() !== "" && Number.isFinite(Number(state));
+      return domain === "media_player" && type === "tv";
+    });
+  }
+
+  _renderRuleRecipes() {
+    const name = this._recipeName;
+    const recipe = RULE_RECIPES[name];
+    const entitySelect = (role, label) => {
+      const choices = this._recipeChoices(name, role);
+      return `<div class="field"><label for="recipe-${role}">${label}</label><select id="recipe-${role}" data-recipe-entity="${role}" required>
+        <option value="">${choices.length ? "Choose an entity" : "No eligible entities"}</option>
+        ${choices.map(({ id, name }) => `<option value="${id}">${escapeHtml(name === id ? id : `${name} · ${id}`)}</option>`).join("")}
+      </select></div>`;
+    };
+    return `<details class="advanced editor-disclosure" data-editor-disclosure="recipes" data-focus-key="rule-recipes">
+      <summary>Starter recipes</summary>
+      <div class="form-grid">
+        <div class="field"><label for="rule-recipe-name">Recipe</label><select id="rule-recipe-name" data-recipe-name data-focus-key="recipe-name">
+          ${Object.entries(RULE_RECIPES).map(([id, item]) => `<option value="${id}" ${id === name ? "selected" : ""}>${item.name}</option>`).join("")}
+        </select></div>
+        ${entitySelect("trigger", recipe.trigger)}
+        ${entitySelect("light", name === "tv" ? "Dimmable light" : "Light")}
+        ${recipe.amount ? `<label class="field"><span>${recipe.amount}</span><input data-recipe-amount type="number" step="1" min="${recipe.min}" ${recipe.max === null ? "" : `max="${recipe.max}"`} value="${recipe.defaultAmount}" required></label>` : ""}
+      </div>
+      <button type="button" class="secondary" data-action="use-recipe">Fill rule draft</button>
+      <div role="status" data-recipe-status></div>
+    </details>`;
+  }
+
+  _useRuleRecipe(button) {
+    const controls = button.closest("details");
+    const inputs = [...controls.querySelectorAll("[required]")];
+    if (inputs.some(input => !input.reportValidity())) return;
+    const [trigger, light, amount] = inputs.map(input => input.value);
+    const name = this._recipeName;
+    if (!this._recipeChoices(name, "trigger").some(choice => choice.id === trigger) ||
+        !this._recipeChoices(name, "light").some(choice => choice.id === light)) {
+      controls.querySelector("[data-recipe-status]").textContent = "An entity is no longer eligible. Reopen the editor to refresh the choices.";
+      return;
+    }
+    const current = this._selectedRuleForm;
+    if (stringifyRule(current) !== this._recipeBaseline && !confirm("Replace the current rule draft with this recipe?")) return;
+    const form = EMPTY_RULE();
+    form.id = current.id;
+    form.enabled = false;
+    form.reason = RULE_RECIPES[name].reason;
+    form.conditions = [{ entity: trigger, operator: name === "darkness" ? "lt" : "is", value: name === "darkness" ? String(Number(amount)) : "on" }];
+    form.intents[0].target = light;
+    if (name === "motion") {
+      form.holdMode = "after";
+      form.holdAfter = "2m";
+    }
+    if (name === "tv") form.intents[0].fields = [{ name: "brightness_pct", operator: "max", value: String(Number(amount)) }];
+    this._selectedRuleForm = form;
+    this._formEdited = true;
+    controls.open = false;
+    this._markDirty();
+    this._render({ replaceEditor: true });
+    this.shadowRoot.querySelector('[data-focus-key="field-id"]')?.focus();
   }
 
   _selectRule(ruleId, { render = true, keepDirty = false, screen = "detail" } = {}) {
@@ -1896,7 +1983,7 @@ class IntentionalPanel extends HTMLElement {
       <section class="card visual-editor editor-stack" data-form-root aria-label="Visual rule editor">
         ${this._renderEditBack()}
         <h2 class="editor-heading">${deviceIcon(target)}${escapeHtml(title)}</h2>
-        ${isNew ? settings : ""}
+        ${isNew ? this._renderRuleRecipes() + settings : ""}
         ${when || this._renderConditionSettings(form)}
         ${showTargets ? brightness || this._renderTargetSettings(form) : ""}
         ${!showTargets && alerts.length ? alertControls : ""}
@@ -2563,6 +2650,13 @@ class IntentionalPanel extends HTMLElement {
     const form = this._selectedRuleForm;
     if (!form) return;
     const target = event.target;
+    if (target.closest("[data-editor-disclosure=recipes]")) {
+      if (event.type === "change" && target.hasAttribute("data-recipe-name")) {
+        this._recipeName = target.value;
+        this._render({ replaceEditor: true });
+      }
+      return;
+    }
     this._formEdited = true;
     if (target.dataset.field && !target.dataset.field.startsWith("alert")) {
       form[target.dataset.field] = target.dataset.field === "enabled" ? target.value === "true" : target.value;
@@ -2696,6 +2790,7 @@ class IntentionalPanel extends HTMLElement {
     if (action === "migration-add") this._addMigrationProposal();
     if (action === "rollback-apply") this._applyRollback();
     if (action === "new-rule") this._newRule();
+    if (action === "use-recipe") this._useRuleRecipe(button);
     if (action === "show-document") this._showDocument();
     if (action === "show-guided-fields") this._showGuidedFields();
     if (action === "guided-document") this._showGuidedDocument();
@@ -3498,7 +3593,7 @@ function appendRuleBlock(contents, replacement) {
   const source = String(contents || "");
   const block = String(replacement || "").trimEnd();
   if (!block) return source;
-  if (!source.trim() || source.trim() === "[]") return `${block}\n`;
+  if (!source) return `${block}\n`;
 
   let root = "";
   for (const line of source.split(/\r\n|[\r\n]/)) {
