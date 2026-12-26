@@ -10,6 +10,11 @@ import sys
 from pathlib import Path
 from urllib.parse import urlsplit
 
+if __package__:
+    from .entity_ids import valid_entity_id
+else:
+    from entity_ids import valid_entity_id
+
 ROOT = Path(__file__).resolve().parents[1]
 EXAMPLES = ROOT / "tools/replay_capture_examples"
 START = "2026-01-15T18:00:00Z"
@@ -140,8 +145,11 @@ def export_entities(output, entities, environment):
         not 1 <= len(entities) <= 20
         or len(set(entities)) != len(entities)
         or any(
-            not re.fullmatch(
-                r"(?:light|binary_sensor|sensor)\.(?!_|.*__)[a-z0-9_]{1,80}(?<!_)", entity
+            not valid_entity_id(
+                entity,
+                domains=("light", "binary_sensor", "sensor"),
+                max_object_length=100,
+                ascii_only=True,
             )
             for entity in entities
         )
@@ -151,7 +159,10 @@ def export_entities(output, entities, environment):
         raise WorkflowError("The export file already exists.")
 
     try:
-        origin = urlsplit(environment.get("HASS_URL", ""))
+        raw_origin = environment.get("HASS_URL", "")
+        if any(char.isspace() or not char.isprintable() for char in raw_origin):
+            raise ValueError
+        origin = urlsplit(raw_origin)
         token = environment.get("HASS_TOKEN", "")
         if (
             origin.scheme != "https"

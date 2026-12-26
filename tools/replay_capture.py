@@ -57,7 +57,10 @@ def fetch_history(start, end, allowlist, *, environment=os.environ):
     # Recorder uses an exclusive end; keep capture inclusive at microsecond precision.
     recorder_end = end + timedelta(microseconds=1)
     try:
-        origin = urlsplit(environment.get("HASS_URL", ""))
+        raw_origin = environment.get("HASS_URL", "")
+        if any(char.isspace() or not char.isprintable() for char in raw_origin):
+            raise ValueError
+        origin = urlsplit(raw_origin)
         token = environment.get("HASS_TOKEN", "")
         if (
             origin.scheme not in {"https", "http"}

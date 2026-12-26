@@ -61,3 +61,47 @@ def test_export_validates_before_connecting(tmp_path):
                 {"HASS_URL": "http://example.invalid", "HASS_TOKEN": "test-token"},
             )
         factory.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "origin",
+    [
+        " https://example.invalid",
+        "https://example.invalid\t",
+        "https://exam\nple.invalid",
+        "\x00https://example.invalid",
+        "https://example.invalid\x7f",
+        "https://example.invalid\u00a0",
+    ],
+)
+def test_raw_origins_reject_whitespace_and_controls(tmp_path, origin):
+    from tools import replay_capture
+
+    environment = {"HASS_URL": origin, "HASS_TOKEN": "fixture-token"}
+    with patch.object(workflow.http.client, "HTTPSConnection") as factory:
+        with pytest.raises(workflow.WorkflowError, match="HTTPS origin"):
+            workflow.export_entities(tmp_path / "output.json", ["light.hall"], environment)
+        with pytest.raises(replay_capture.CaptureError, match="HTTP"):
+            replay_capture.fetch_history(
+                replay_capture.instant(workflow.START),
+                replay_capture.instant("2026-01-15T18:05:00Z"),
+                {"light.hall": set()},
+                environment=environment,
+            )
+        factory.assert_not_called()
+
+
+@pytest.mark.parametrize("length", [81, 100, 101])
+def test_export_matches_semantic_role_object_length(tmp_path, length):
+    output = tmp_path / "entities.json"
+    entity = f"sensor.{'a' * length}"
+    environment = {"HASS_URL": "https://example.invalid", "HASS_TOKEN": "fixture-token"}
+    with patch.object(workflow.http.client, "HTTPSConnection") as factory:
+        if length == 101:
+            with pytest.raises(workflow.WorkflowError, match="entity IDs"):
+                workflow.export_entities(output, [entity], environment)
+            factory.assert_not_called()
+        else:
+            factory.return_value.getresponse.return_value.__enter__.return_value.status = 200
+            workflow.export_entities(output, [entity], environment)
+            assert json.loads(output.read_text()) == {entity: []}

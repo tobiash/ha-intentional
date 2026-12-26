@@ -40,7 +40,8 @@ for inspection. Use a fresh directory to rerun it.
 
 With `HASS_URL` (an HTTPS origin) and `HASS_TOKEN` already set in your shell,
 explicitly request up to 20 light, binary sensor, or sensor IDs. Use a new
-destination in a private local directory.
+destination in a private local directory. Enter the origin without spaces or
+control characters.
 
 ```sh
 python tools/desktop_workflow.py export-entities "$demo_dir/local-entities.json" \
@@ -51,8 +52,9 @@ PYTHONPATH=src:. python -m tools.desktop_author --allowlist "$demo_dir/local-ent
 
 Each exact ID must return HTTP 200 from its own state lookup. The exporter
 uses the status only, follows no redirects and writes only the selected IDs
-as keys with empty alias lists. For authoring, export only lights and binary
-sensors. For [semantic roles](semantic-roles.md), copy
+as keys with empty alias lists. Export and semantic roles accept ASCII object
+IDs up to 100 characters. For desktop authoring, export only lights and binary
+sensors with object IDs up to 80 characters. For [semantic roles](semantic-roles.md), copy
 relevant IDs into your local inventory and fill in the area, labels, light
 capabilities, and sensor roles you have verified. Keep entity IDs private
 when they reveal household details.
