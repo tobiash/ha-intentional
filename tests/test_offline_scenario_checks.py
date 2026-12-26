@@ -179,3 +179,33 @@ def test_reports_and_replay_omit_input_values(capsys, tmp_path):
         code, report = run_check(capsys, rules, checks)
         assert code == 2
         assert "private-" not in json.dumps(report)
+
+
+@pytest.mark.parametrize(
+    ("document", "diagnostic"),
+    [
+        (
+            "- id: example\n  emit: {target: switch.indoor_camera, "
+            'set: {!!merge alternate: {state: "off"}}}\n',
+            "explicit YAML tags",
+        ),
+        ("- id: !!timestamp private-invalid\n", "explicit YAML tags"),
+        ("- id: 2026-02-31\n", "implicit YAML timestamps"),
+        ("- 2026-02-31: example\n", "implicit YAML timestamps"),
+    ],
+)
+def test_yaml_tags_and_timestamps_rejected_before_construction(
+    capsys, tmp_path, monkeypatch, document, diagnostic
+):
+    def unexpected_loader(*args, **kwargs):
+        pytest.fail("unsupported YAML reached rule loader")
+
+    monkeypatch.setattr(scenario_checks, "load_rules_from_string", unexpected_loader)
+    rules = tmp_path / "unsupported.yaml"
+    rules.write_text(document)
+    code, report = run_check(capsys, rules)
+    assert code == 2
+    assert report["status"] == "invalid"
+    assert diagnostic in report["reason"]
+    assert "private-invalid" not in report["reason"]
+    assert "2026-02-31" not in report["reason"]

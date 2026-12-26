@@ -66,7 +66,8 @@ Results apply at evaluation checkpoints under the supplied sensor values and
 action choices. Desired state and declared policy are simulator observations.
 Physical camera behavior, live dispatch, and states between checkpoints are
 outside this model. Supported rules use direct targets and known
-`entity.state` inputs. Templates, YAML anchors, aliases and merges, rule inheritance, scene includes,
+`entity.state` inputs. Templates, YAML anchors, aliases, merges, explicit tags, and implicit timestamps, as well
+as rule inheritance and scene includes,
 selectors, edge observations,
 wall-clock expressions, dynamic timers, effects, alerts, scenes, animations,
 and value generators are unsupported. Unknown and unavailable sensor values

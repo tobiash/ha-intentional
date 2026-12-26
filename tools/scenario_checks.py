@@ -114,11 +114,11 @@ def validate_payload(value):
 
 
 def preflight_yaml(text):
-    if any(
-        isinstance(token, (yaml.tokens.AliasToken, yaml.tokens.AnchorToken))
-        for token in yaml.scan(text, Loader=yaml.SafeLoader)
-    ):
-        raise CheckInputError("YAML anchors and aliases are unsupported")
+    for token in yaml.scan(text, Loader=yaml.SafeLoader):
+        if isinstance(token, (yaml.tokens.AliasToken, yaml.tokens.AnchorToken)):
+            raise CheckInputError("YAML anchors and aliases are unsupported")
+        if isinstance(token, yaml.tokens.TagToken):
+            raise CheckInputError("explicit YAML tags are unsupported")
     for document in yaml.compose_all(text, Loader=yaml.SafeLoader):
         pending = [document]
         while pending:
@@ -131,9 +131,13 @@ def preflight_yaml(text):
                         raise CheckInputError(
                             "scenes, includes, inheritance, and YAML merges are unsupported"
                         )
-                    pending.append(value)
+                    pending.extend((key, value))
             elif isinstance(node, yaml.SequenceNode):
                 pending.extend(node.value)
+            elif isinstance(node, yaml.ScalarNode) and node.tag == "tag:yaml.org,2002:timestamp":
+                raise CheckInputError(
+                    "implicit YAML timestamps are unsupported; quote date strings"
+                )
 
 
 def load_model(path, initial):
