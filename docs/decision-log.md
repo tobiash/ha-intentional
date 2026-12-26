@@ -41,7 +41,8 @@ by reconciliation, including across retries.
 | `cause_changed`, `cause_released` | A primary winner appeared, changed, or stopped controlling a target. |
 | `manual_override`, `manual_cleared` | Intentional captured a manual request or cleared an active override through `intentional.clear`. These can occur between ticks. |
 | `service_applied`, `service_failed` | A reconciliation service call succeeded or failed. |
-| `service_denied_target_policy`, `service_target_policy_recovered` | A target policy blocked dispatch or allowed dispatch to resume. |
+| `service_denied_target_policy` | A target policy blocked dispatch. |
+| `service_target_policy_recovered` | A prior policy denial was cleared. The policy code describes the previous denial. This event can occur without a service call. |
 | `withdraw_skipped_target_policy`, `withdraw_cancelled_user_change` | Target policy or a user change stopped a withdrawal. |
 
 Service application means Home Assistant accepted the call. Superseded

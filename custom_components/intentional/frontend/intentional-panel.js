@@ -122,12 +122,17 @@ class IntentionalPanel extends HTMLElement {
     clearTimeout(this._worldRefreshTimer);
     clearTimeout(this._validateTimer);
     this._worldRefreshTimer = null;
+    this._activity = null;
     this._detached = true;
   }
 
   set hass(hass) {
     const previous = this._hass;
     this._hass = hass;
+    if (previous?.user?.id !== hass?.user?.id || previous?.user?.is_admin !== hass?.user?.is_admin) {
+      this._activity = null;
+      if (this._screen === "devices") this._render();
+    }
     if (!this._loaded && hass) {
       this._loaded = true;
       this._load();
@@ -549,14 +554,19 @@ class IntentionalPanel extends HTMLElement {
 
   async _review() {
     if (this._busy) return;
+    const candidate = this._candidateContents();
     if (!(await this._validate())) {
       this.shadowRoot?.querySelector?.('[data-live-region="validation"] [role="alert"]')?.scrollIntoView({block: "center"});
       return;
     }
+    if (this._candidateContents() !== candidate) return;
     const request = ++this._previewRequest;
-    const candidate = this._candidateContents();
     const fingerprint = candidateFingerprint(candidate);
+    const published = this._document?.contents;
+    const candidateRules = this._validation?.normalized;
     this._busy = true;
+    if (this._stage === "Reviewed") this._stage = "Checked";
+    this._reviewedFingerprint = "";
     this._preview = null;
     this._render();
     try {
@@ -566,13 +576,24 @@ class IntentionalPanel extends HTMLElement {
         this._error = preview.errors?.map(formatValue).join(" · ") || "Preview failed. Check the draft and try again.";
         return;
       }
-      this._preview = preview;
+      if (!Array.isArray(preview.preview)) throw new Error("Candidate impact is unavailable. Try reviewing again.");
+      const [world, baseline] = await Promise.all([
+        optionalReviewComparison(this._api("GET", "world")),
+        typeof published === "string" && Array.isArray(candidateRules)
+          ? optionalReviewComparison(this._api("POST", "validate", { contents: published })) : null,
+      ]);
+      if (request !== this._previewRequest || candidateFingerprint(this._candidateContents()) !== fingerprint) return;
+      this._preview = {
+        ...preview,
+        impact: compareReviewImpact(world, preview),
+        modifierChanges: compareReviewModifiers(baseline?.valid ? baseline.normalized : null, candidateRules),
+      };
       if (this._screen === "edit") this._screen = "review";
       this._reviewedFingerprint = fingerprint;
       this._stage = "Reviewed";
       this._error = "";
     } catch (err) {
-      if (request === this._previewRequest) this._error = err.message || String(err);
+      if (request === this._previewRequest) this._error = err.body?.errors?.map(formatValue).join(" · ") || err.message || String(err);
     } finally {
       this._busy = false;
       this._render();
@@ -1271,6 +1292,87 @@ class IntentionalPanel extends HTMLElement {
     </section>`;
   }
 
+  _activityAllowed() {
+    return this._workspace === "intent" && this._screen === "devices"
+      && this._hass?.user?.is_admin === true;
+  }
+
+  _openActivity(target) {
+    if (!this._activityAllowed()) return;
+    this._activity = { target, hours: "24", entryTarget: target };
+    void this._loadActivity(target, "24");
+  }
+
+  async _loadActivity(target, hours) {
+    if (!this._activityAllowed() || !this._activity) return;
+    const previous = this._activity;
+    const snapshot = previous.appliedTarget === target && previous.appliedHours === hours
+      ? previous.snapshot : null;
+    const activity = {
+      ...previous, target, hours, appliedTarget: target, appliedHours: hours,
+      snapshot, loading: true, error: "",
+    };
+    this._activity = activity;
+    this._render();
+    const params = new URLSearchParams({ limit: String(ACTIVITY_LIMIT) });
+    if (target) params.set("target", target);
+    if (hours) params.set("since_ms", String(Date.now() - Number(hours) * 3600000));
+    const current = () => this._activity === activity && this._activityAllowed() && !this._detached;
+    try {
+      const result = await this._api("GET", `decision_log?${params}`);
+      if (!current()) return;
+      if (!Array.isArray(result?.events) || !Number.isInteger(result.capacity)
+          || typeof result.persistent !== "boolean") throw new Error("Invalid decision log response");
+      activity.snapshot = {
+        events: result.events,
+        capacity: result.capacity,
+        persistent: result.persistent,
+        loadedAt: Date.now(),
+      };
+    } catch (error) {
+      if (!current()) return;
+      if ([401, 403].includes(Number(error.status))) {
+        activity.snapshot = null;
+        activity.error = "Activity requires Home Assistant administrator access.";
+      } else {
+        activity.error = error.status === 503 ? "Activity is unavailable while Intentional is unloaded."
+          : "Could not load activity. Check the entity ID or try again.";
+      }
+    } finally {
+      if (current()) {
+        activity.loading = false;
+        this._render();
+      }
+    }
+  }
+
+  _renderActivity() {
+    const { target, hours, appliedTarget, appliedHours, snapshot, loading, error } = this._activity;
+    return `<section class="overview device-explorer activity">
+      <button class="secondary" data-action="close-activity">Back to devices</button>
+      <h1 id="device-activity-title" tabindex="-1">Device activity</h1>
+      <form class="activity-filters">
+        <label>Target entity ID
+          <input name="target" placeholder="All devices" maxlength="255"
+            pattern="[a-z0-9_]+[.][a-z0-9_]+" value="${escapeHtml(target)}">
+        </label>
+        <label>Time range <select name="hours">${[...ACTIVITY_RANGES].map(([value, label]) =>
+          `<option value="${value}" ${hours === value ? "selected" : ""}>${label}</option>`).join("")}</select></label>
+        <button class="secondary" type="submit">Update activity</button>
+      </form>
+      <p role="status">${loading ? "Loading activity…" : snapshot ?
+        `${snapshot.events.length} recorded events · Loaded ${escapeHtml(formatMsTimestamp(snapshot.loadedAt))}` : ""}</p>
+      ${error ? `<p role="alert">${error}${snapshot ? " Showing the previous results." : ""}</p>` : ""}
+      ${snapshot ? `<p class="muted">Results for ${escapeHtml(appliedTarget || "all devices")} ·
+        ${ACTIVITY_RANGES.get(appliedHours)}</p>
+        <p class="muted">Keeps up to ${snapshot.capacity} events across all targets.
+        ${snapshot.persistent ? "Local persistence is enabled." : "History resets when Intentional unloads."}</p>
+        ${snapshot.events.length >= ACTIVITY_LIMIT ? `<p>Showing the newest ${ACTIVITY_LIMIT} matches. Older matches may be omitted. Narrow the time range or target.</p>` : ""}
+        ${snapshot.events.length ? `<ol class="activity-events">${snapshot.events.map(renderActivityEvent).join("")}</ol>`
+          : "<p>No recorded activity matches these filters.</p>"}` : ""}
+    </section>`;
+  }
+
   async _inspectRules() {
     const document = this._document;
     const request = {};
@@ -1307,7 +1409,7 @@ class IntentionalPanel extends HTMLElement {
 
     return `<section class="overview rule-inspection">
       <button class="secondary" data-action="inspection-back">All rules</button>
-      <h2>Rule inspection</h2>
+      <h2 id="rule-inspection-title" tabindex="-1">Rule inspection</h2>
       <div class="actions">
         <label for="inspection-search">Search rules or entities</label>
         <input type="search" id="inspection-search" value="${escapeHtml(this._inspectionSearch)}">
@@ -1327,10 +1429,12 @@ class IntentionalPanel extends HTMLElement {
   }
 
   _renderDevices() {
+    if (this._activity) return this._renderActivity();
     const groups = buildDeviceGroups(this._world || {}, this._ledgerRules(), this._hass || {}, this._deviceSearch);
     return `<section class="overview device-explorer">
       <button class="secondary" data-action="devices-overview">All rules</button>
       <h1>Devices</h1>
+      ${this._activityAllowed() ? '<p><button class="secondary" data-action="open-activity">All device activity</button></p>' : ""}
       <label for="device-search">Search devices or entities</label>
       <input id="device-search" type="search" value="${escapeHtml(this._deviceSearch)}">
       ${this._worldError ? `<p role="status">${this._world ? "Showing the last Intentional snapshot." : "Intentional live status unavailable."} <button class="secondary" data-action="refresh-world">Retry live status</button></p>` : ""}
@@ -1394,6 +1498,8 @@ class IntentionalPanel extends HTMLElement {
         return `<li><span>${this._ruleLink(rule.id)} · ${escapeHtml(status || "Status unavailable")}${suppliesField ? " · Contributing" : ""}${wait == null ? "" : ` · Starts ${formatRemaining(wait)} if conditions hold`}${hold?.remaining_ms == null ? "" : ` · Hold ends ${formatRemaining(hold.remaining_ms)}`}</span></li>`;
       }).join("")}</ul>` : ""}
       ${timers.length ? `<h3>Timers</h3><ul class="evidence-list">${timers.join("")}</ul>` : ""}
+      ${this._activityAllowed() ? `<button class="link-button" data-action="open-activity" data-target="${escapeHtml(id)}"
+        aria-label="Activity for ${escapeHtml(id)}">Activity</button>` : ""}
       ${id.includes(".") ? `<button class="link-button" data-action="open-entity" data-entity-id="${escapeHtml(id)}" data-focus-key="device-ha:${escapeHtml(id)}">Open in Home Assistant</button>` : ""}
     </details>`;
   }
@@ -2121,24 +2227,35 @@ class IntentionalPanel extends HTMLElement {
 
   _renderPreview() {
     if (!this._preview) return "";
-    const summary = summarizePreview(this._preview);
-    const facts = [`${summary.unchanged} already aligned`, `${summary.effects} effect${summary.effects === 1 ? "" : "s"}`];
-    if (summary.withdrawals != null) facts.push(`${summary.withdrawals} withdrawal${summary.withdrawals === 1 ? "" : "s"}`);
-    const rows = (this._preview.preview || []).map(item => {
-      const changes = Object.entries(item.changes || {}).filter(([, change]) => change?.changed === true);
-      if (!changes.length) return "";
-      const fields = changes.map(([key, change]) => {
-        const name = change.field || key;
-        const label = name === "brightness_pct" ? "Brightness" : name.replaceAll("_", " ");
-        const value = input => input == null ? "Unknown" : formatValue(input) + (name === "brightness_pct" ? "%" : "");
-        return `<div><dt>${escapeHtml(label)}</dt><dd>${escapeHtml(value(change.from))} → ${escapeHtml(value(change.to))}</dd></div>`;
-      }).join("");
-      return `<section><h3>${escapeHtml(this._friendlyName(item.target))}</h3><dl class="detail-values">${fields}</dl></section>`;
-    }).join("");
-    return `<div class="consequences"><h2>${escapeHtml(summary.headline)}</h2>
-      ${summary.errors.length ? `<div role="alert" class="error-box">${summary.errors.map(escapeHtml).join("<br>")}</div>` : ""}
-      ${rows}<p>${facts.join(" · ")}</p></div>
-      <details data-key="preview"><summary>Technical details</summary><pre>${escapeHtml(JSON.stringify(this._preview, null, 2))}</pre></details>`;
+    const {impact, modifierChanges, ...preview} = this._preview;
+    const fieldValue = (value, field, absent) => value === undefined ? absent
+      : value === null ? "Unknown" : formatValue(value) + (field === "brightness_pct" ? "%" : "");
+    const fields = (list, absent = "No desired value") => `<dl class="detail-values">${list.map(({field, from, to, modifiers = []}) =>
+      `<div><dt>${escapeHtml(field === "brightness_pct" ? "Brightness" : field.replaceAll("_", " "))}</dt>
+        <dd>${escapeHtml(fieldValue(from, field, absent))} → ${escapeHtml(fieldValue(to, field, absent))}
+        ${modifiers.length ? `<small> · Current modifiers: ${escapeHtml(modifiers.map(item => `${item.operation} ${formatValue(item.value)}`).join(", "))}</small>` : ""}</dd></div>`
+    ).join("")}</dl>`;
+    const targets = impact.targets.map(({target, label, changes}) =>
+      `<section><h3>${escapeHtml(this._friendlyName(target))} · ${label}</h3>${fields(changes)}</section>`).join("");
+    const history = impact.history.map(({target, changes}) =>
+      `<section><h3>${escapeHtml(this._friendlyName(target))} · Lifecycle impact unknown</h3>${fields(changes, "Unknown")}</section>`).join("");
+    const effects = impact.effects.map(({effect, horizon}) =>
+      `<li>${escapeHtml(`${effect.domain}.${effect.service} · ${effect.rule_id}`)} · ${horizon === 0 ? "Now" : `By ${horizon / 1000} s`}${effect.target ? ` · ${escapeHtml(formatValue(effect.target))}` : ""}</li>`).join("");
+    return `<div class="consequences"><h2>Live impact preview</h2>
+      ${impact.baselineKnown ? `<p>Current desired → candidate desired</p>
+        ${targets}${history}${!targets && !history ? "<p>No resolved desired-state changes in this snapshot.</p>" : ""}`
+        : '<p role="status">Current desired state is unavailable. Changes and withdrawals could not be compared.</p>'}
+      ${impact.drift.length ? `<details data-key="review-drift"><summary>Existing drift (${impact.drift.length} ${impact.drift.length === 1 ? "target" : "targets"})</summary>
+        <p>Actual → unchanged desired</p>${impact.drift.map(({target, changes}) =>
+          `<section><h3>${escapeHtml(this._friendlyName(target))}</h3>${fields(changes)}</section>`).join("")}</details>` : ""}
+      ${modifierChanges?.length ? `<details data-key="review-modifiers"><summary>Configured modifier changes (${modifierChanges.length})</summary>
+        ${modifierChanges.map(({id, target, changes}) =>
+          `<section><h3>${escapeHtml(id)} · ${escapeHtml(target)}</h3>${fields(changes, "Not configured")}</section>`).join("")}</details>` : ""}
+      ${effects ? `<details data-key="review-effects"><summary>Simulated candidate effects (${impact.effects.length})</summary><ul>${effects}</ul></details>` : ""}
+      ${impact.actualUnknown ? '<p class="muted">Some actual values are unavailable for drift comparison.</p>' : ""}
+      <p class="muted">Fresh evaluation omits live selector expansion, timer history, overrides and policies. Live effect delivery and candidate modifier attribution are unknown.${modifierChanges == null ? " Configured modifiers could not be compared." : ""}</p>
+      </div>
+      <details data-key="preview"><summary>Technical details</summary><pre>${escapeHtml(JSON.stringify(preview, null, 2))}</pre></details>`;
   }
 
   _clearScenarioFeedback() {
@@ -2259,7 +2376,8 @@ class IntentionalPanel extends HTMLElement {
 
   _render({ replaceEditor = false } = {}) {
     if (!this.shadowRoot) return;
-    const viewKey = [this._workspace, this._screen, this._editorMode, this._selectedRuleId, this._selectedAlertId].join("|");
+    if (!this._activityAllowed()) this._activity = null;
+    const viewKey = [Boolean(this._activity), this._workspace, this._screen, this._editorMode, this._selectedRuleId, this._selectedAlertId].join("|");
     const sameView = viewKey === this._renderedViewKey;
     const preserveEditor = sameView && !replaceEditor && this._workspace === "intent" && this._screen === "edit" && Boolean(this.shadowRoot.querySelector("[data-editor-region]"));
     const version = this._health?.version ? `v${this._health.version}` : "";
@@ -2318,6 +2436,15 @@ class IntentionalPanel extends HTMLElement {
   _bindEvents(preserveEditor = false) {
     this._bindEntityPicker(preserveEditor);
     const listen = (node, event, callback) => { if (node) node[`on${event}`] = callback; };
+    const activityFilters = this.shadowRoot.querySelector(".activity-filters");
+    listen(activityFilters, "input", () => {
+      this._activity.target = activityFilters.elements.target.value;
+      this._activity.hours = activityFilters.elements.hours.value;
+    });
+    listen(activityFilters, "submit", event => {
+      event.preventDefault();
+      void this._loadActivity(activityFilters.elements.target.value, activityFilters.elements.hours.value);
+    });
     listen(this.shadowRoot.querySelector("#inspection-search"), "input", event => { this._inspectionSearch = event.target.value; this._render(); });
     listen(this.shadowRoot.querySelector("#inspection-filter"), "change", event => { this._inspectionFilter = event.target.value; this._render(); });
     listen(this.shadowRoot.querySelector("#device-search"), "input", event => { this._deviceSearch = event.target.value; this._render(); });
@@ -2580,6 +2707,20 @@ class IntentionalPanel extends HTMLElement {
       this._render();
     }
     if (action === "continue-draft") { this._screen = "edit"; this._render(); }
+    if (action === "open-activity") {
+      this._openActivity(button.dataset.target || "");
+      return;
+    }
+    if (action === "close-activity") {
+      const target = this._activity.entryTarget;
+      this._activity = null;
+      this._render();
+      const entry = [...this.shadowRoot.querySelectorAll('[data-action="open-activity"]')]
+        .find(node => (node.dataset.target || "") === target);
+      if (entry?.closest("details")) entry.closest("details").open = true;
+      entry?.focus();
+      return;
+    }
     if (action === "inspect-rules" && this._document) {
       this._inspectionReturn = this._captureDeviceNavigation(button);
       this._inspectionSearch = "";
@@ -3772,6 +3913,107 @@ function renderSourceChanges(before, after) {
   return `<h3>Before</h3><pre>${block(left)}</pre><h3>After</h3><pre>${block(right)}</pre>`;
 }
 
+async function optionalReviewComparison(request) {
+  let timeout;
+  try {
+    return await Promise.race([
+      request,
+      new Promise(resolve => { timeout = setTimeout(resolve, 1500, null); }),
+    ]);
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+function compareReviewModifiers(published, candidate) {
+  if (!Array.isArray(published) || !Array.isArray(candidate)) return null;
+  const modifiersByRule = rules => new Map(rules.filter(rule => rule.enabled !== false).map(rule => {
+    const target = formatValue(rule.target);
+    return [JSON.stringify([rule.id, target]), {
+      id: rule.id, target,
+      values: Object.fromEntries(["cap", "floor", "offset", "multiply"].flatMap(operation =>
+        Object.entries(rule[operation] || {}).map(([field, value]) => [`${operation} ${field}`, value]))),
+    }];
+  }));
+  const current = modifiersByRule(published);
+  const draft = modifiersByRule(candidate);
+  const groups = [];
+  for (const key of new Set([...current.keys(), ...draft.keys()])) {
+    const before = current.get(key);
+    const after = draft.get(key);
+    const changes = [];
+    for (const field of new Set([...Object.keys(before?.values || {}), ...Object.keys(after?.values || {})])) {
+      const from = before?.values[field];
+      const to = after?.values[field];
+      if (from !== to) changes.push({field, from, to});
+    }
+    if (changes.length) groups.push({id: (after || before).id, target: (after || before).target, changes});
+  }
+  return groups;
+}
+
+function compareReviewImpact(world, preview) {
+  const records = world?.desired_records ?? world?.targets;
+  const baselineKnown = Array.isArray(records);
+  const current = new Map((baselineKnown ? records : []).filter(item => item.desired).map(item => [item.target, item.desired]));
+  const projections = new Map((world?.targets || []).map(item => [item.target, item]));
+  const candidate = new Map(preview.preview.map(item => [item.target, item]));
+  const targets = [];
+  const drift = [];
+  const history = [];
+  let actualUnknown = false;
+  const equal = (left, right) => left === right || (
+    left != null && right != null && typeof left === "object" && typeof right === "object"
+    && Array.isArray(left) === Array.isArray(right)
+    && Object.keys(left).length === Object.keys(right).length
+    && Object.keys(left).every(key => Object.hasOwn(right, key) && equal(left[key], right[key]))
+  );
+  if (baselineKnown) {
+    for (const target of new Set([...current.keys(), ...candidate.keys()])) {
+      const row = candidate.get(target);
+      const projection = projections.get(target);
+      const historyDependent = projection?.manual_override || projection?.rules?.some(rule =>
+        rule.active_intent_count > 0 && ["held", "lingering"].includes(rule.phase));
+      const omitted = [];
+      const before = current.get(target) || {};
+      const after = row?.desired ?? Object.fromEntries(Object.entries(row?.changes || {}).map(([key, change]) =>
+        [change.field || key, change.to]));
+      const changes = [];
+      const mismatches = [];
+      for (const field of new Set([...Object.keys(before), ...Object.keys(after)])) {
+        const from = before[field];
+        const to = after[field];
+        if (!equal(from, to)) {
+          const modifiers = projection?.fields?.find(item => item.field === field)?.modifiers;
+          const destination = to === undefined && historyDependent ? omitted : changes;
+          destination.push({field, from, to, modifiers});
+        } else {
+          const actual = Object.values(row?.changes || {}).find(change => change.field === field)
+            || row?.changes?.[field];
+          if (projections.get(target)?.plan_match === "match" || !actual?.changed) continue;
+          if (actual.from == null || ["unknown", "unavailable"].includes(row?.actual?.state)
+              || ["unknown", "unavailable"].includes(actual.from)) {
+            actualUnknown = true;
+          } else {
+            mismatches.push({field, from: actual.from, to});
+          }
+        }
+      }
+      if (changes.length) targets.push({
+        target, changes,
+        label: !current.has(target) ? "New desired target" : !row ? "Potential withdrawal" : "Desired values changed",
+      });
+      if (omitted.length) history.push({target, changes: omitted});
+      if (mismatches.length) drift.push({target, changes: mismatches});
+    }
+  }
+  const effects = (preview.phases || []).flatMap(phase =>
+    (phase.effects || []).map(effect => ({effect, horizon: phase.horizon_ms})));
+  return {baselineKnown, targets, drift, history, effects, actualUnknown};
+}
+
 function summarizePreview(result) {
   const targets = result?.preview || result?.targets || [];
   const nowChanges = targets.filter((item) => Object.values(item.changes || {}).some((change) => change?.changed === true));
@@ -4000,6 +4242,55 @@ function renderDetailValues(values, formatter = String) {
   return `<dl class="detail-values">${values.filter(([, value]) => value != null).map(([label, value]) => `<div><dt>${escapeHtml(label)}</dt><dd>${escapeHtml(formatter(value))}</dd></div>`).join("") || `<div class="muted">No timestamps available.</div>`}</dl>`;
 }
 
+const ACTIVITY_LIMIT = 500;
+const ACTIVITY_RANGES = new Map([
+  ["1", "Last hour"], ["24", "Last 24 hours"], ["168", "Last 7 days"],
+  ["720", "Last 30 days"], ["", "All retained activity"],
+]);
+
+const ACTIVITY_ACTIONS = new Map([
+  ["cause_changed", "Primary control changed"],
+  ["cause_released", "Primary control ended"],
+  ["manual_override", "Manual override captured"],
+  ["manual_cleared", "Manual override cleared"],
+  ["service_applied", "Home Assistant accepted the service call"],
+  ["service_failed", "Service call failed"],
+  ["service_denied_target_policy", "Target policy blocked the service call"],
+  ["service_target_policy_recovered", "Service call policy denial cleared"],
+  ["withdraw_skipped_target_policy", "Target policy skipped withdrawal"],
+  ["withdraw_cancelled_user_change", "A user change cancelled withdrawal"],
+]);
+const ACTIVITY_WITHDRAWAL_ACTIONS = new Map([
+  ["service_applied", "Home Assistant accepted the withdrawal call"],
+  ["service_failed", "Withdrawal call failed"],
+  ["service_denied_target_policy", "Target policy blocked withdrawal"],
+  ["service_target_policy_recovered", "Withdrawal policy denial cleared"],
+]);
+const ACTIVITY_REASONS = new Map([
+  ["observe_only", "Target policy allows observation only"],
+  ["field_not_allowed", "Target policy disallows a field"],
+  ["automatic_state_forbidden", "Target policy disallows the automatic state"],
+  ["user_authority_required", "Target policy requires user authority"],
+  ["target_unavailable", "Target was unavailable"],
+  ["max_retries_exhausted", "Retry limit reached"],
+]);
+
+function renderActivityEvent(event) {
+  const withdrawal = event.withdraw === true;
+  const action = (withdrawal ? ACTIVITY_WITHDRAWAL_ACTIONS.get(event.kind) : null)
+    || ACTIVITY_ACTIONS.get(event.kind) || "Unrecognized activity";
+  const reason = event.kind === "service_target_policy_recovered"
+    ? null : ACTIVITY_REASONS.get(event.policy_code);
+  const source = event.source === "manual" ? "Manual control"
+    : event.source === "rule" && event.rule_id ? `Rule ${event.rule_id}` : null;
+  const cause = event.kind === "manual_override" || event.kind === "manual_cleared" ? ""
+    : source ? `${withdrawal || event.kind === "cause_released" ? "Previous" : "Recorded"} primary cause · ${source}`
+      : "Primary cause unknown";
+  return `<li><strong>${escapeHtml(action)}</strong> ·
+    <span>${escapeHtml(event.target)}</span> · <span>${escapeHtml(formatMsTimestamp(event.timestamp_ms))}</span>
+    ${cause || reason ? `<div class="muted">${escapeHtml([cause, reason].filter(Boolean).join(" · "))}</div>` : ""}</li>`;
+}
+
 function formatMsTimestamp(value) {
   if (value == null) return "Unavailable";
   const date = new Date(Number(value));
@@ -4177,6 +4468,11 @@ const styles = `
   .history-item span { display: block; color: var(--secondary-text-color); font-size: 12px; }
   .empty-state { min-height: 320px; display: grid; place-content: center; text-align: center; }
   .device-entry { margin-bottom: 12px; }
+  .activity-filters { display: flex; flex-wrap: wrap; align-items: end; gap: 8px; }
+  .activity-filters label { display: grid; gap: 4px; max-width: 100%; }
+  .activity-filters input, .activity-filters select { max-width: 100%; }
+  .activity-events { padding-inline-start: 1.5rem; overflow-wrap: anywhere; }
+  .activity-events li { margin-block: 8px; }
   .device-explorer > h1 { margin-block: 12px; }
   .device-explorer > label { display: block; font-weight: 600; }
   .device-explorer > input { width: min(100%, 32rem); margin-block: 4px 12px; }
