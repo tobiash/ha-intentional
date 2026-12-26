@@ -127,6 +127,7 @@ from .document_validation import (  # noqa: TID252
 )
 from .guided_fields import guided_rule_fields  # noqa: TID252
 from .ha_migration import MAX_SOURCE_BYTES, convert_automation, source_fingerprint  # noqa: TID252
+from .repair_advisor import repair_spans
 
 MAX_MIGRATION_AUTOMATIONS = 500
 from .lifecycle_writer import LifecycleWriter, lifecycle_writer_key  # noqa: TID252
@@ -1126,6 +1127,9 @@ class IntentionalValidateView(HomeAssistantView):
             return _error("Request body must include string `contents`", "bad_request", 400)
         rules, findings = validate_document(contents)
         hass = request.app["hass"]
+        repair = {}
+        if data.get("repair_advisor") is True and not findings["errors"]:
+            repair["repair_spans"] = await hass.async_add_executor_job(repair_spans, contents)
         return web.json_response(
             redact_sensitive(
                 {
@@ -1136,6 +1140,7 @@ class IntentionalValidateView(HomeAssistantView):
                     "errors": findings["errors"],
                     "warnings": [*findings["warnings"], *_validation_warnings(hass, rules)],
                     **({"inspection": inspection_rules(rules)} if data.get("inspection") is True else {}),
+                    **repair,
                 }
             ),
             status=(
