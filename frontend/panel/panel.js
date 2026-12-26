@@ -1254,7 +1254,7 @@ class IntentionalPanel extends HTMLElement {
     if (action === "migration-propose") this._proposeMigration();
     if (action === "migration-add") this._addMigrationProposal();
     if (action === "rollback-apply") this._applyRollback();
-    if (action === "new-rule") this._newRule();
+    if (action === "new-rule" && this._document && !this._documentLoading && !this._loadError) this._newRule();
     if (action === "use-recipe") this._useRuleRecipe(button);
     if (action === "show-document") this._showDocument();
     if (action === "show-guided-fields") this._showGuidedFields();
@@ -1265,6 +1265,9 @@ class IntentionalPanel extends HTMLElement {
       this._screen = button.dataset.destination;
       this._error = "";
       this._render();
+      if (this._screen === "overview" && this._selectedRuleId === "__new__") {
+        this.shadowRoot?.querySelector('[data-action="new-rule"]')?.focus();
+      }
     }
     if (action === "continue-draft") { this._screen = "edit"; this._render(); }
     if (action === "open-activity") {

@@ -959,6 +959,7 @@ class IntentionalPanel extends HTMLElement {
     this._preview = null;
     this._simulation = null;
     this._render();
+    this.shadowRoot?.querySelector("[data-recipe-summary]")?.focus();
   }
 
   _recipeChoices(name, role) {
@@ -1011,10 +1012,10 @@ class IntentionalPanel extends HTMLElement {
     const recipe = RULE_RECIPES[name];
     const entitySelect = (role, label) =>
       `<div class="field"><label for="recipe-${role}">${label}</label><select id="recipe-${role}" data-recipe-entity="${role}" required>
-        ${this._recipeOptions(role).map(([id, label]) => `<option value="${id}">${escapeHtml(label)}</option>`).join("")}
+        <option value="">Choose an entity</option>
       </select></div>`;
     return `<details class="advanced editor-disclosure" data-editor-disclosure="recipes" data-focus-key="rule-recipes">
-      <summary>Starter recipes</summary>
+      <summary data-recipe-summary data-focus-key="recipe-summary">Starter recipes</summary>
       <div class="form-grid">
         <div class="field"><label for="rule-recipe-name">Recipe</label><select id="rule-recipe-name" data-recipe-name data-focus-key="recipe-name">
           ${Object.entries(RULE_RECIPES).map(([id, item]) => `<option value="${id}" ${id === name ? "selected" : ""}>${item.name}</option>`).join("")}
@@ -1467,7 +1468,7 @@ class IntentionalPanel extends HTMLElement {
     const rules = allRules.filter(rule => (phase === "all" || rule.section === phase) && (group === "all" || rule.group === group) && [rule.id, headings.get(rule.id), rule.title, rule.group, rule.profile, ...(rule.definition?.labels || []), ...rule.targets.flatMap(target => [target.id, target.title])].join(" ").toLocaleLowerCase().includes(query));
     if (!allRules.length && this._loadError) return `<div class="empty">Rules could not be read. Use Reload to try again.</div>`;
     if (!allRules.length && (this._loading || !this._document)) return `<div class="empty">Reading rules…</div>`;
-    if (!allRules.length) return `<div class="empty">No rules yet. Use Create or import below.</div>`;
+    if (!allRules.length) return `<div class="empty">No rules yet.</div>`;
     const groups = [...new Set(allRules.map(rule => rule.group).filter(Boolean))].sort();
     const narrowed = phase !== "all" || group !== "all";
     const filtered = Boolean(query) || narrowed;
@@ -1535,9 +1536,9 @@ class IntentionalPanel extends HTMLElement {
     return `<section class="overview">
       <div class="ledger-head ${this._worldError || attention || unconfirmed || degraded ? "needs-attention" : !this._world ? "loading" : ""}" role="status"><h2>${escapeHtml(title)}</h2>${detail ? `<p>${escapeHtml(detail)}</p>` : ""}${this._worldError ? `<p>${escapeHtml(this._worldError)}</p><button class="secondary" data-action="refresh-world">Retry live status</button>` : ""}${this._worldUpdatedAt && this._world && this._worldError ? `<small>Last checked ${escapeHtml(new Date(this._worldUpdatedAt).toLocaleTimeString())}</small>` : ""}</div>
       ${!this._world && !this._worldError ? `<div class="loading-placeholder" aria-hidden="true">Loading live status…</div>` : ""}
-      <div class="actions device-entry"><button class="secondary" data-action="show-devices" ${this._documentLoading ? "disabled" : ""}>Browse devices</button> <button class="secondary" data-action="inspect-rules" ${!this._document || this._documentLoading ? "disabled" : ""}>Inspect rules</button></div>
+      <div class="actions device-entry"><button data-action="new-rule" ${!this._document || this._documentLoading || this._loadError ? "disabled" : ""}>Create rule</button><button class="secondary" data-action="show-devices" ${this._documentLoading ? "disabled" : ""}>Browse devices</button> <button class="secondary" data-action="inspect-rules" ${!this._document || this._documentLoading ? "disabled" : ""}>Inspect rules</button></div>
       <div class="ledger">${this._renderRules(rules)}</div>
-      <details class="create" data-key="create"><summary>Create or import</summary><div class="actions"><button data-action="new-rule">Create Rule</button><button class="secondary" data-action="show-document">Import or edit document YAML</button><button class="secondary" data-action="migration-discover">Migrate HA automation</button></div>${this._renderMigration()}</details>
+      <details class="create" data-key="create"><summary>Import and migration</summary><div class="actions"><button class="secondary" data-action="show-document">Import or edit document YAML</button><button class="secondary" data-action="migration-discover">Migrate HA automation</button></div>${this._renderMigration()}</details>
     </section>`;
   }
 
@@ -2818,6 +2819,7 @@ class IntentionalPanel extends HTMLElement {
     this._renderedViewKey = viewKey;
     this._bindEvents(preserveEditor);
     restoreViewState(this.shadowRoot, viewState);
+    if (replaceEditor) this._refreshRecipeChoices();
     if (navigate) {
       const title = this.shadowRoot.querySelector("h1, h2");
       if (title) {
@@ -3103,7 +3105,7 @@ class IntentionalPanel extends HTMLElement {
     if (action === "migration-propose") this._proposeMigration();
     if (action === "migration-add") this._addMigrationProposal();
     if (action === "rollback-apply") this._applyRollback();
-    if (action === "new-rule") this._newRule();
+    if (action === "new-rule" && this._document && !this._documentLoading && !this._loadError) this._newRule();
     if (action === "use-recipe") this._useRuleRecipe(button);
     if (action === "show-document") this._showDocument();
     if (action === "show-guided-fields") this._showGuidedFields();
@@ -3114,6 +3116,9 @@ class IntentionalPanel extends HTMLElement {
       this._screen = button.dataset.destination;
       this._error = "";
       this._render();
+      if (this._screen === "overview" && this._selectedRuleId === "__new__") {
+        this.shadowRoot?.querySelector('[data-action="new-rule"]')?.focus();
+      }
     }
     if (action === "continue-draft") { this._screen = "edit"; this._render(); }
     if (action === "open-activity") {
@@ -4843,6 +4848,8 @@ function reconcileDom(current, next) {
       if (disclosure && attr.name === "open") continue;
       if (current.getAttribute(attr.name) !== attr.value) current.setAttribute(attr.name, attr.value);
     }
+    // Recipe entity options are populated only while the disclosure is open.
+    if (current.hasAttribute("data-recipe-entity")) return;
     if (["INPUT", "TEXTAREA"].includes(current.tagName)) {
       if (current.hasAttribute("data-scenario-field") && current.type === "checkbox") current.checked = next.checked;
       if (current.getRootNode().activeElement !== current && current.value !== next.value) current.value = next.value;

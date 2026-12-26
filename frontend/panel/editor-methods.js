@@ -21,6 +21,7 @@
     this._preview = null;
     this._simulation = null;
     this._render();
+    this.shadowRoot?.querySelector("[data-recipe-summary]")?.focus();
   }
 
   _recipeChoices(name, role) {
@@ -73,10 +74,10 @@
     const recipe = RULE_RECIPES[name];
     const entitySelect = (role, label) =>
       `<div class="field"><label for="recipe-${role}">${label}</label><select id="recipe-${role}" data-recipe-entity="${role}" required>
-        ${this._recipeOptions(role).map(([id, label]) => `<option value="${id}">${escapeHtml(label)}</option>`).join("")}
+        <option value="">Choose an entity</option>
       </select></div>`;
     return `<details class="advanced editor-disclosure" data-editor-disclosure="recipes" data-focus-key="rule-recipes">
-      <summary>Starter recipes</summary>
+      <summary data-recipe-summary data-focus-key="recipe-summary">Starter recipes</summary>
       <div class="form-grid">
         <div class="field"><label for="rule-recipe-name">Recipe</label><select id="rule-recipe-name" data-recipe-name data-focus-key="recipe-name">
           ${Object.entries(RULE_RECIPES).map(([id, item]) => `<option value="${id}" ${id === name ? "selected" : ""}>${item.name}</option>`).join("")}
