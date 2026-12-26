@@ -131,3 +131,37 @@ def test_reject_plan_that_cannot_fit_capture_limits(tmp_path):
     result = run_tool("capture_plan", rules)
     assert result.returncode == 2
     assert "observations exceed replay_capture per-step limits" in result.stderr
+
+
+def test_plan_keeps_lifecycle_dependencies_and_does_not_expand_selectors(tmp_path):
+    rules = tmp_path / "rules.yaml"
+    rules.write_text("""
+- id: climate
+  while:
+    sensor.temperature:
+      enter: {gte: 25}
+      exit: {lt: 20}
+  hold:
+    until:
+      binary_sensor.window: on
+  intent: {light.test: {state: on}}
+- id: selector
+  observe:
+    select:
+      entities:
+        - domain: binary_sensor
+          area: private-area
+          state: on
+  intent:
+    select:
+      - domain: light
+        area: private-area
+        brightness_pct: 20
+""")
+    plan = output("capture_plan", rules)
+    assert plan["observations"] == {"sensor.temperature": [], "binary_sensor.window": []}
+    assert plan["literal_actual_targets"] == ["light.test"]
+    assert plan["limitations"] == [
+        "selector_observations_need_memberships_and_fields",
+        "selector_targets_need_memberships",
+    ]
