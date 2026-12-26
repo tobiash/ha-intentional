@@ -9,6 +9,7 @@ import pytest
 from intentional.dashboard_presentation import dashboard_presentation
 from intentional.engine import Engine
 from intentional.yaml_loader import Rule
+from tests.browser_harness import add_local_script, browser_page
 
 playwright = pytest.importorskip("playwright.sync_api", reason="optional browser tests need Playwright")
 CHROMIUM = which("chromium") or which("google-chrome")
@@ -36,14 +37,11 @@ def page():
     data["capabilities"]["configure"] = True
     for row in data["rules"]:
         row.update(name=row["rule_id"].title(), enable_entity_id=f"switch.rule_{row['rule_id']}")
-    with playwright.sync_playwright() as manager:
-        browser = manager.chromium.launch(executable_path=CHROMIUM, headless=True)
-        page = browser.new_page(viewport={"width": 390, "height": 844})
-        page.set_default_timeout(5000)
+    with browser_page(playwright, CHROMIUM, viewport={"width": 390, "height": 844}) as page:
         page.set_content("""<style>body{margin:12px;font:14px system-ui;background:#f5f5f5}
           ha-card{display:block;border-radius:16px;background:white;box-shadow:0 2px 8px #ddd}
           </style><intentional-card></intentional-card>""")
-        page.add_script_tag(path=str(CARD))
+        add_local_script(page, CARD)
         page.evaluate("""data => {
           window.payload = data; window.calls = []; window.services = [];
           window.card = document.querySelector('intentional-card');
@@ -58,7 +56,6 @@ def page():
         page.get_by_role("button", name="Automation").wait_for()
         page.wait_for_function("card._data !== null")
         yield page
-        browser.close()
 
 
 def test_local_popup_status_first_shared_scope_and_deliberate_settings(page):
@@ -146,7 +143,9 @@ def test_action_failure_visible_and_popup_mobile_screenshot(page):
     page.get_by_role("button", name="Automation").click()
     page.locator('details[data-detail="evening"] > summary').click()
     assert page.evaluate("card.shadowRoot.querySelector('dialog').scrollWidth <= innerWidth")
-    page.screenshot(path="/tmp/opencode/intentional-card-mobile.png")
+    screenshot = Path("/tmp/opencode/intentional-card-mobile.png")
+    screenshot.parent.mkdir(parents=True, exist_ok=True)
+    screenshot.write_bytes(page.screenshot())
     page.get_by_role("button", name="Settings", exact=True).click()
     page.evaluate("() => {hass.callService = async () => {throw new Error('permission denied')}}")
     page.get_by_role("button", name="Resume listed overrides").click()

@@ -6,6 +6,8 @@ from shutil import which
 import pytest
 import yaml
 
+from tests.browser_harness import add_local_script, browser_page
+
 playwright = pytest.importorskip("playwright.sync_api", reason="optional browser tests need Playwright")
 CHROMIUM = which("chromium") or which("google-chrome")
 pytestmark = pytest.mark.skipif(not CHROMIUM, reason="system Chromium is required")
@@ -14,10 +16,7 @@ PANEL = Path(__file__).parent.parent / "custom_components/intentional/frontend/i
 
 @pytest.fixture
 def page():
-    with playwright.sync_playwright() as manager:
-        browser = manager.chromium.launch(executable_path=CHROMIUM, headless=True)
-        page = browser.new_page(viewport={"width": 1280, "height": 800})
-        page.set_default_timeout(5_000)
+    with browser_page(playwright, CHROMIUM, viewport={"width": 1280, "height": 800}) as page:
         page.set_content("""<style>
           body { margin: 0; font: 16px Arial; --primary-text-color: #202124;
             --secondary-text-color: #59636b; --primary-background-color: #fafafa;
@@ -25,7 +24,7 @@ def page():
             --divider-color: #ddd; --primary-color: #006b8f; --text-primary-color: white; }
           #ha-scroll { height: 800px; overflow: auto; }
         </style><div id="ha-scroll"><intentional-panel></intentional-panel></div>""")
-        page.add_script_tag(path=str(PANEL))
+        add_local_script(page, PANEL)
         page.evaluate("""() => {
           window.panel = document.querySelector('intentional-panel');
           window.rules = '- id: occupied\\n  reason: Keep the room comfortable\\n  while:\\n    binary_sensor.motion: on\\n  intent:\\n    light.desk:\\n      state: on\\n      brightness_pct: 60\\n';
@@ -45,7 +44,6 @@ def page():
           window.hass = {states: {'light.desk': {state:'off', attributes: {friendly_name:'Desk lamp'}}, 'binary_sensor.motion': {state: 'on', attributes: {friendly_name: 'Room motion', device_class:'motion'}}}, callApi: (_method, path, data) => api(_method, path.replace('intentional/', ''), data)};
         }""")
         yield page
-        browser.close()
 
 
 def test_delayed_data_shows_loading_and_never_false_alignment(page):
