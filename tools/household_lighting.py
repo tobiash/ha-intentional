@@ -6,7 +6,6 @@ import argparse
 import asyncio
 import json
 import re
-from datetime import datetime
 from pathlib import Path
 
 import yaml
@@ -18,9 +17,11 @@ from intentional.yaml_loader import load_rules_from_string
 
 if __package__:
     from .entity_ids import valid_entity_id
+    from .offset_timestamps import parse_utc_timestamp
     from .scenario_checks import CheckInputError, fields, integer, read_json
 else:
     from entity_ids import valid_entity_id
+    from offset_timestamps import parse_utc_timestamp
     from scenario_checks import CheckInputError, fields, integer, read_json
 
 NAME = r"[a-z][a-z0-9_]{0,47}"
@@ -47,12 +48,10 @@ def limits(value):
 
 
 def timestamp(value):
-    if not isinstance(value, str):
-        raise CheckInputError("expected an ISO 8601 timestamp with an offset")
-    result = datetime.fromisoformat(value)
-    if result.utcoffset() is None:
-        raise CheckInputError("timestamp requires an offset")
-    return result
+    try:
+        return parse_utc_timestamp(value)
+    except ValueError as exc:
+        raise CheckInputError(str(exc)) from None
 
 
 def entries(value, maximum):

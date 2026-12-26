@@ -7,6 +7,7 @@ import asyncio
 import json
 import math
 from collections import Counter
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -19,6 +20,11 @@ from intentional.simulation import simulate_timeline, validate_simulation_input
 from intentional.when_parser import Comparison, EntityRef, LogicalOp, parse_when
 from intentional.yaml_loader import load_rules_from_string
 
+if __package__:
+    from .offset_timestamps import parse_utc_timestamp
+else:
+    from offset_timestamps import parse_utc_timestamp
+
 MAX_CAPTURE_BYTES = 8 * 1024 * 1024
 MAX_YAML_BYTES = 128 * 1024
 MAX_YAML_TOKENS = 8_000
@@ -26,6 +32,11 @@ MAX_RULES = 100
 MAX_WINDOW_MS = 7 * 86_400_000
 EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 MISSING = object()
+TEMPLATE_MARKERS = ("{{", "{%", "{#")
+ANNOTATION_LIMITATION = (
+    "This mode substitutes placeholders for alert annotation text. "
+    "Alert behavior and notification content cannot be compared in this mode."
+)
 
 
 class ReplayInputError(ValueError):
@@ -40,7 +51,41 @@ def read_text(path: Path, limit: int) -> str:
     return raw.decode("utf-8")
 
 
-def check_yaml(contents: str, *, rules: bool = False, unique_keys: bool = False) -> None:
+class ReplayRuleLoader(yaml.SafeLoader):
+    """Reject ambiguous rule mappings before the schema loader sees them."""
+
+    def construct_mapping(self, node: yaml.MappingNode, deep: bool = False) -> dict:
+        keys = set()
+        for key_node, _ in node.value:
+            if key_node.tag == "tag:yaml.org,2002:merge":
+                raise ReplayInputError("YAML merge keys are unsupported")
+            if not isinstance(key_node, yaml.ScalarNode):
+                raise ReplayInputError("YAML mapping keys must be scalars")
+            key = self.construct_object(key_node)
+            if key in keys:
+                raise ReplayInputError("duplicate YAML mapping key")
+            keys.add(key)
+        return super().construct_mapping(node, deep=deep)
+
+
+def is_annotation_value(path: tuple[str | int | None, ...]) -> bool:
+    if path[:1] == ("rules",):
+        path = path[1:]
+    match path:
+        case (int(), "alert", "annotations", str()):
+            return True
+        case (int(), "alert", int(), "annotations", str()):
+            return True
+    return False
+
+
+def check_yaml(
+    contents: str,
+    *,
+    rules: bool = False,
+    omit_alert_annotations: bool = False,
+    rule_loader: type[yaml.SafeLoader] = yaml.SafeLoader,
+) -> int:
     if len(contents.encode("utf-8")) > MAX_YAML_BYTES:
         raise ReplayInputError("YAML exceeds 128 KiB")
     depth = 0
@@ -69,32 +114,36 @@ def check_yaml(contents: str, *, rules: bool = False, unique_keys: bool = False)
             depth -= 1
         if (
             rules
+            and not omit_alert_annotations
             and isinstance(token, yaml.ScalarToken)
-            and any(marker in token.value for marker in ("{{", "{%", "{#"))
+            and any(marker in token.value for marker in TEMPLATE_MARKERS)
         ):
             raise ReplayInputError("rule templates are unsupported in deterministic replay")
+    omitted = 0
     for document in yaml.compose_all(contents, Loader=yaml.SafeLoader):
-        pending = [document]
+        pending = [(document, ())]
         while pending:
-            node = pending.pop()
+            node, path = pending.pop()
             if isinstance(node, yaml.MappingNode):
-                if unique_keys:
-                    keys = set()
-                    for key, _ in node.value:
-                        if not isinstance(key, yaml.ScalarNode) or key.tag != "tag:yaml.org,2002:str":
-                            raise ReplayInputError("rule mapping keys must be strings")
-                        if key.value in keys:
-                            raise ReplayInputError("duplicate YAML mapping key")
-                        keys.add(key.value)
                 for key, value in node.value:
-                    pending.extend((key, value))
+                    name = key.value if key.tag == "tag:yaml.org,2002:str" else None
+                    pending.append((key, (None,)))
+                    pending.append((value, (*path, name)))
             elif isinstance(node, yaml.SequenceNode):
-                pending.extend(node.value)
-            elif isinstance(node, yaml.ScalarNode) and node.tag == "tag:yaml.org,2002:timestamp":
-                raise ReplayInputError("implicit YAML timestamps are unsupported; quote dates")
+                pending.extend((item, (*path, index)) for index, item in enumerate(node.value))
+            elif isinstance(node, yaml.ScalarNode):
+                if node.tag == "tag:yaml.org,2002:timestamp":
+                    raise ReplayInputError("implicit YAML timestamps are unsupported; quote dates")
+                if rules and omit_alert_annotations:
+                    if node.tag == "tag:yaml.org,2002:str" and is_annotation_value(path):
+                        omitted += 1
+                    elif any(marker in node.value for marker in TEMPLATE_MARKERS):
+                        raise ReplayInputError(
+                            "rule templates are unsupported outside alert annotation text"
+                        )
     if rules:
         declarations = 0
-        for document in yaml.safe_load_all(contents):
+        for document in yaml.load_all(contents, Loader=rule_loader):
             if isinstance(document, dict) and document.get("scenes"):
                 raise ReplayInputError("scene definitions and includes are unsupported")
             entries = document.get("rules", []) if isinstance(document, dict) else document
@@ -107,31 +156,56 @@ def check_yaml(contents: str, *, rules: bool = False, unique_keys: bool = False)
                 declarations += max(1, len(intent)) if isinstance(intent, dict) else 1
                 if declarations > MAX_RULES:
                     raise ReplayInputError("rule declarations and target entries exceed 100")
+    return omitted
 
 
-def load_engine(path: Path, start_ms: int, *, unique_keys: bool = False) -> Engine:
+def load_engine(
+    path: Path, start_ms: int, *, omit_alert_annotations: bool = False
+) -> tuple[Engine, int]:
     contents = read_text(path, MAX_YAML_BYTES)
-    check_yaml(contents, rules=True, unique_keys=unique_keys)
+    omitted = check_yaml(
+        contents,
+        rules=True,
+        omit_alert_annotations=omit_alert_annotations,
+        rule_loader=ReplayRuleLoader,
+    )
     rules = load_rules_from_string(contents)
     if len(rules) > MAX_RULES:
         raise ReplayInputError("rules exceed 100 expanded rules")
     if any(rule.scene for rule in rules):
         raise ReplayInputError("Home Assistant scene rules are unsupported")
+    if omitted:
+        # The schema loader validates original text and size limits without evaluating Jinja.
+        # Remove text from the validated rules before they reach the engine.
+        for index, rule in enumerate(rules):
+            if rule.alerts:
+                rules[index] = replace(
+                    rule,
+                    alerts=tuple(
+                        replace(
+                            alert,
+                            summary="Omitted for replay",
+                            annotations={
+                                key: "Omitted for replay" if key == "summary" else ""
+                                for key in alert.annotations
+                            },
+                        )
+                        for alert in rule.alerts
+                    ),
+                )
     engine = Engine(clock_fn=lambda: start_ms, selector_resolver=lambda _: [])
     engine.load_rules(rules)
-    return engine
+    return engine, omitted
 
 
 def start_milliseconds(start: str | None) -> int:
     if start is None:
         return 0
-    instant = datetime.fromisoformat(start)
-    if instant.utcoffset() is None:
-        raise ReplayInputError("start needs a timezone offset")
-    elapsed = instant - EPOCH
-    if elapsed.microseconds % 1000:
-        raise ReplayInputError("start must be aligned to milliseconds")
-    return elapsed // timedelta(milliseconds=1)
+    try:
+        instant = parse_utc_timestamp(start, milliseconds=True)
+    except ValueError as exc:
+        raise ReplayInputError(str(exc)) from None
+    return (instant - EPOCH) // timedelta(milliseconds=1)
 
 
 def parse_request(request: Any) -> tuple[list[dict[str, Any]], dict[str, Any]]:
@@ -396,7 +470,12 @@ def compare_steps(
 
 
 async def replay(
-    request: Any, baseline: Path, candidate: Path, start: str | None
+    request: Any,
+    baseline: Path,
+    candidate: Path,
+    start: str | None,
+    *,
+    omit_alert_annotations: bool = False,
 ) -> dict[str, Any]:
     timeline, options = parse_request(request)
     start_ms = start_milliseconds(start)
@@ -410,9 +489,12 @@ async def replay(
         ) from None
     results = {}
     input_coverage = {}
+    omitted_annotations = {}
     for side, path in (("baseline", baseline), ("candidate", candidate)):
         try:
-            engine = load_engine(path, start_ms)
+            engine, omitted_annotations[side] = load_engine(
+                path, start_ms, omit_alert_annotations=omit_alert_annotations
+            )
             steps = await simulate_timeline(engine, timeline, **options)
         except (
             ValueError,
@@ -438,6 +520,7 @@ async def replay(
         "schema_version": 1,
         "steps": len(timeline),
         "coverage": input_coverage,
+        **({"omitted_alert_annotations": omitted_annotations} if omit_alert_annotations else {}),
         "capture": {
             "steps_with_observed_updates": sum(bool(step.get("states")) for step in timeline),
             "steps_with_actual_updates": sum(bool(step.get("actual")) for step in timeline),
@@ -446,6 +529,7 @@ async def replay(
             ),
         },
         "uncertainty": [
+            *([ANNOTATION_LIMITATION] if omit_alert_annotations else []),
             "Only supplied steps are evaluated. Recorder gaps, attribute completeness and "
             "same-timestamp ordering are unknown.",
             "Both runs share actual snapshots. Simulated calls do not change later inputs. "
@@ -464,6 +548,11 @@ def print_text(report: dict[str, Any]) -> None:
     differences = report["differences"]
     intervals = report["changed_intervals"]
     print(f"{len(differences)}/{report['steps']} changed steps in {len(intervals)} intervals.")
+    if counts := report.get("omitted_alert_annotations"):
+        print(
+            f"Omitted alert annotation values (baseline {counts['baseline']}, "
+            f"candidate {counts['candidate']})."
+        )
     for label, totals in report["call_totals"].items():
         print(
             f"{label.capitalize()} calls: "
@@ -511,12 +600,23 @@ def main() -> int:
     parser.add_argument("candidate", type=Path, help="candidate rules YAML")
     parser.add_argument("--start", help="offset-aware ISO 8601 start")
     parser.add_argument("--format", choices=("text", "json"), default="text")
+    parser.add_argument(
+        "--omit-alert-annotations", action="store_true", help="omit alert annotation text"
+    )
     args = parser.parse_args()
     try:
         request = json.loads(
             read_text(args.capture, MAX_CAPTURE_BYTES), parse_constant=reject_json_constant
         )
-        report = asyncio.run(replay(request, args.baseline, args.candidate, args.start))
+        report = asyncio.run(
+            replay(
+                request,
+                args.baseline,
+                args.candidate,
+                args.start,
+                omit_alert_annotations=args.omit_alert_annotations,
+            )
+        )
     except (ValueError, OSError, TypeError, OverflowError, RecursionError, yaml.YAMLError) as exc:
         # Keep user-supplied payloads and local paths out of diagnostics.
         message = (

@@ -10,7 +10,7 @@ import os
 import re
 import sys
 from collections import defaultdict
-from datetime import UTC, datetime, timedelta
+from datetime import timedelta
 from pathlib import Path
 from urllib.parse import quote, urlencode, urlsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -19,8 +19,10 @@ from intentional.simulation import MAX_ACTUAL_STATES_PER_STEP, validate_simulati
 
 if __package__:
     from .entity_ids import valid_entity_id
+    from .offset_timestamps import parse_utc_timestamp
 else:
     from entity_ids import valid_entity_id
+    from offset_timestamps import parse_utc_timestamp
 
 MAX_BYTES = 8 * 1024 * 1024
 ATTRIBUTE = re.compile(r"[a-z][a-z0-9_]{0,63}", re.ASCII)
@@ -33,14 +35,9 @@ class CaptureError(ValueError):
 
 def instant(value):
     try:
-        if not isinstance(value, str) or not re.match(r"^\d{4}-\d{2}-\d{2}T", value):
-            raise ValueError
-        parsed = datetime.fromisoformat(value)
-        if parsed.utcoffset() is None:
-            raise ValueError
-        return parsed.astimezone(UTC)
-    except (ValueError, OverflowError):
-        raise CaptureError("Expected a timestamp with an explicit UTC offset.") from None
+        return parse_utc_timestamp(value)
+    except ValueError as exc:
+        raise CaptureError(str(exc)) from None
 
 
 def read_history(stream):

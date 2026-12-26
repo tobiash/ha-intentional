@@ -31,3 +31,9 @@ Use a short window and check replay_diff's coverage. A plan identifies potential
 inputs. Recorder availability, start snapshots, and timeline limits depend on
 the actual history. Templates, scene definitions, and scene targets are outside
 the replay loader's supported subset.
+
+For rules with templated alert annotation text, explicitly pass
+`--omit-alert-annotations` to both capture_plan and replay_diff. The plan
+reports the number of substituted annotations across the supplied files.
+Alert behavior and notification content are outside the comparison in this
+mode. Templates elsewhere still cause a validation error.

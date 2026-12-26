@@ -22,15 +22,17 @@ else:
 CLOCK = "__time__.time_of_day"
 
 
-def plan_capture(paths):
+def plan_capture(paths, *, omit_alert_annotations=False):
     fields = set()
     targets = set()
     limitations = set()
     clock = False
+    omitted_count = 0
     for path in paths:
         if not path.is_file():
             raise ReplayInputError("expected a local regular rule file")
-        engine = load_engine(path, 0, unique_keys=True)
+        engine, omitted = load_engine(path, 0, omit_alert_annotations=omit_alert_annotations)
+        omitted_count += omitted
         required, selector_rules = static_dependencies(engine)
         fields.update(required)
         if selector_rules:
@@ -57,18 +59,20 @@ def plan_capture(paths):
             limitations.add("invalid_observation_names_omitted")
             continue
         if field == "changed":
-            observations[entity]
+            observations.setdefault(entity, set())
             inferred.append(key)
         elif field in {"state", "availability"}:
-            observations[entity]
+            observations.setdefault(entity, set())
         elif field in RESERVED:
             unsupported.append(key)
         else:
             observations[entity].add(field)
 
-    if len(observations) > MAX_ACTUAL_STATES_PER_STEP or sum(
-        2 + len(attributes) for attributes in observations.values()
-    ) > MAX_STATE_UPDATES_PER_STEP:
+    if (
+        len(observations) > MAX_ACTUAL_STATES_PER_STEP
+        or sum(2 + len(attributes) for attributes in observations.values())
+        > MAX_STATE_UPDATES_PER_STEP
+    ):
         raise ReplayInputError("observations exceed replay_capture per-step limits")
     if any(not valid_entity_id(target, ascii_only=True) for target in targets):
         limitations.add("invalid_target_names_omitted")
@@ -80,6 +84,7 @@ def plan_capture(paths):
         "inferred_change_pulses": inferred,
         "unsupported_fields": unsupported,
         "limitations": sorted(limitations),
+        **({"omitted_alert_annotations": omitted_count} if omit_alert_annotations else {}),
     }
 
 
@@ -87,16 +92,27 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("baseline", type=Path)
     parser.add_argument("candidate", type=Path, nargs="?")
+    parser.add_argument(
+        "--omit-alert-annotations", action="store_true", help="Replace alert annotation text"
+    )
     args = parser.parse_args()
     try:
         paths = [args.baseline]
         if args.candidate is not None:
             paths.append(args.candidate)
-        plan = plan_capture(paths)
+        plan = plan_capture(paths, omit_alert_annotations=args.omit_alert_annotations)
     except ReplayInputError as exc:
         parser.exit(2, f"capture_plan: {exc}\n")
-    except (ValueError, KeyError, TypeError, ArithmeticError, RuntimeError,
-            RuleLoadError, OSError, yaml.YAMLError):
+    except (
+        ValueError,
+        KeyError,
+        TypeError,
+        ArithmeticError,
+        RuntimeError,
+        RuleLoadError,
+        OSError,
+        yaml.YAMLError,
+    ):
         parser.exit(2, "capture_plan: invalid or unreadable rule file\n")
     print(json.dumps(plan, indent=2, sort_keys=True))
     return 0

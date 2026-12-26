@@ -22,7 +22,8 @@ def output(name, *args):
     return json.loads(result.stdout)
 
 
-def test_plan_drives_offline_replay(tmp_path):
+@pytest.mark.parametrize("omit_annotations", [False, True])
+def test_plan_drives_offline_replay(tmp_path, omit_annotations):
     baseline, candidate, history, capture = (
         tmp_path / name for name in ("left.yaml", "right.yaml", "history.json", "capture.json")
     )
@@ -42,7 +43,26 @@ def test_plan_drives_offline_replay(tmp_path):
     set:
       state: "off"
 """)
-    plan = output("capture_plan", baseline, candidate)
+    omission_flags = []
+    if omit_annotations:
+        with baseline.open("a") as stream:
+            stream.write("""
+  alert:
+    name: HallMotion
+    resolve_after: 2m
+    severity: info
+    annotations:
+      summary: "{{ states('sensor.private_annotation') }}"
+""")
+        rejected = run_tool("capture_plan", baseline, candidate)
+        assert rejected.returncode == 2
+        assert rejected.stdout == ""
+        assert "sensor.private_annotation" not in rejected.stderr
+        omission_flags.append("--omit-alert-annotations")
+
+    plan = output("capture_plan", baseline, candidate, *omission_flags)
+    if omit_annotations:
+        assert plan.pop("omitted_alert_annotations") == 1
     assert plan == {
         "observations": {"binary_sensor.hall": [], "sensor.lux": ["level"], "sensor.mode": []},
         "literal_actual_targets": ["light.hall"],
@@ -55,12 +75,16 @@ def test_plan_drives_offline_replay(tmp_path):
     def row(entity, state, at=START, **attributes):
         return {"entity_id": entity, "state": state, "last_changed": at, "attributes": attributes}
 
-    history.write_text(json.dumps([
-        [row("sensor.lux", "5", level=5, private="excluded")],
-        [row("binary_sensor.hall", "off"), row("binary_sensor.hall", "on", END)],
-        [row("sensor.mode", "private-value")],
-        [row("light.hall", "off")],
-    ]))
+    history.write_text(
+        json.dumps(
+            [
+                [row("sensor.lux", "5", level=5, private="excluded")],
+                [row("binary_sensor.hall", "off"), row("binary_sensor.hall", "on", END)],
+                [row("sensor.mode", "private-value")],
+                [row("light.hall", "off")],
+            ]
+        )
+    )
     flags = []
     for entity, attributes in plan["observations"].items():
         flags.extend(["--entity", entity])
@@ -69,12 +93,34 @@ def test_plan_drives_offline_replay(tmp_path):
     for target in plan["literal_actual_targets"]:
         flags.extend(["--entity", target])
     timeline = output(
-        "replay_capture", "--history", history, "--start", START,
-        "--end", END, "--timezone", "UTC", *flags,
+        "replay_capture",
+        "--history",
+        history,
+        "--start",
+        START,
+        "--end",
+        END,
+        "--timezone",
+        "UTC",
+        *flags,
     )
     assert "private" not in timeline["timeline"][0]["actual"]["sensor.lux"]["attributes"]
     capture.write_text(json.dumps(timeline))
-    report = output("replay_diff", capture, baseline, candidate, "--start", START, "--format", "json")
+    report = output(
+        "replay_diff",
+        capture,
+        baseline,
+        candidate,
+        "--start",
+        START,
+        "--format",
+        "json",
+        *omission_flags,
+    )
+    if omit_annotations:
+        assert report["omitted_alert_annotations"] == {"baseline": 1, "candidate": 0}
+        assert "sensor.private_annotation" not in json.dumps(report)
+
     assert report["differences"]
     for coverage in report["coverage"].values():
         assert coverage["static_fields_never_recorded"] == []
@@ -84,13 +130,17 @@ def test_plan_drives_offline_replay(tmp_path):
     ]
 
 
-@pytest.mark.parametrize("source", [
-    "private-value: [",
-    "rules: []\nrules: [] # private-value",
-    "- id: private-value\n  when: 'sensor.a == 1'\n  when: 'sensor.b == 2'",
-    "&private-anchor [*private-anchor]",
-    "# private-value" + " " * (128 * 1024),
-], ids=["malformed", "duplicate-root", "duplicate-rule", "alias", "oversize"])
+@pytest.mark.parametrize(
+    "source",
+    [
+        "private-value: [",
+        "rules: []\nrules: [] # private-value",
+        "- id: private-value\n  when: 'sensor.a == 1'\n  when: 'sensor.b == 2'",
+        "&private-anchor [*private-anchor]",
+        "# private-value" + " " * (128 * 1024),
+    ],
+    ids=["malformed", "duplicate-root", "duplicate-rule", "alias", "oversize"],
+)
 def test_bad_input_has_no_source_in_diagnostics(tmp_path, source):
     path = tmp_path / "private-path.yaml"
     path.write_text(source)
@@ -127,7 +177,7 @@ def test_plan_marks_unsupported_pulses_and_generated_values(tmp_path):
 def test_reject_plan_that_cannot_fit_capture_limits(tmp_path):
     rules = tmp_path / "rules.yaml"
     when = " or ".join(f"sensor.item_{index} == 1" for index in range(101))
-    rules.write_text(f'- id: wide\n  when: {when}\n  emit: {{target: light.hall}}\n')
+    rules.write_text(f"- id: wide\n  when: {when}\n  emit: {{target: light.hall}}\n")
     result = run_tool("capture_plan", rules)
     assert result.returncode == 2
     assert "observations exceed replay_capture per-step limits" in result.stderr
