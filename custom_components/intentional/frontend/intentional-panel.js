@@ -184,6 +184,7 @@ class IntentionalPanel extends HTMLElement {
     this._worldRefreshTimer = null;
     if (!live) return;
     clearTimeout(live.poll);
+    clearTimeout(live.retry);
     live.connection?.removeEventListener?.("ready", live.ready);
     live.connection?.removeEventListener?.("disconnected", live.disconnected);
     if (live.unsubscribe) void Promise.resolve().then(live.unsubscribe).catch(() => {});
@@ -207,30 +208,63 @@ class IntentionalPanel extends HTMLElement {
       live.poll = setTimeout(() => this._scheduleWorldRefresh(), delay);
     };
     live.armPoll = armPoll;
-    live.ready = () => this._scheduleWorldRefresh();
-    live.disconnected = () => { live.subscribed = false; armPoll(); };
+    const subscribe = async () => {
+      if (this._live !== live || live.offline || live.subscribing ||
+          live.unsubscribe || !connection?.subscribeMessage) return;
+      clearTimeout(live.retry);
+      live.subscribing = true;
+      try {
+        // HA restores established subscriptions on reconnect. Each server
+        // subscription begins with an invalidation to cover missed changes.
+        const unsubscribe = await connection.subscribeMessage(() => {
+          if (this._live !== live) return;
+          live.subscribed = true;
+          this._scheduleWorldRefresh();
+        }, { type: "intentional/subscribe_panel" });
+        if (this._live === live) live.unsubscribe = unsubscribe;
+        else await unsubscribe();
+      } catch {
+        if (this._live === live && !live.offline) live.retry = setTimeout(subscribe, 15000);
+      } finally {
+        live.subscribing = false;
+      }
+    };
+    live.ready = () => {
+      live.offline = false;
+      void subscribe();
+      this._scheduleWorldRefresh();
+    };
+    live.disconnected = () => {
+      live.offline = true;
+      live.subscribed = false;
+      clearTimeout(live.retry);
+      armPoll();
+    };
     connection?.addEventListener?.("ready", live.ready);
     connection?.addEventListener?.("disconnected", live.disconnected);
-    if (connection?.subscribeMessage) {
-      // HA restores the subscription after reconnect. The server sends an
-      // initial invalidation on every subscription to cover the reconnect gap.
-      void connection.subscribeMessage(() => {
-        if (this._live !== live) return;
-        live.subscribed = true;
-        this._scheduleWorldRefresh();
-      }, { type: "intentional/subscribe_panel" }).then(unsubscribe => {
-        if (this._live !== live) return unsubscribe();
-        live.unsubscribe = unsubscribe;
-      }).catch(() => armPoll());
-    }
+    void subscribe();
     this._scheduleWorldRefresh();
     armPoll();
+  }
+
+  _liveReadInFlight(live) {
+    return live.refreshing || (this._workspace === "intent" && this._worldPromise) ||
+      (this._workspace === "alert" && (this._alertsFetching ||
+        (this._selectedAlertId && this._detailFetching)));
+  }
+
+  _resumeLiveRefresh() {
+    const live = this._live;
+    if (live?.pending && !this._liveReadInFlight(live)) {
+      live.pending = false;
+      this._scheduleWorldRefresh();
+    }
   }
 
   _scheduleWorldRefresh() {
     const live = this._live;
     if (!live) return;
-    if (live.refreshing || (this._workspace === "intent" && this._worldPromise)) {
+    if (this._liveReadInFlight(live)) {
       live.pending = true;
       return;
     }
@@ -238,6 +272,10 @@ class IntentionalPanel extends HTMLElement {
     this._worldRefreshTimer = setTimeout(async () => {
       this._worldRefreshTimer = null;
       if (this._live !== live) return;
+      if (this._liveReadInFlight(live)) {
+        live.pending = true;
+        return;
+      }
       live.refreshing = true;
       try {
         if (this._workspace === "intent") await this._refreshWorld();
@@ -248,10 +286,7 @@ class IntentionalPanel extends HTMLElement {
       } finally {
         live.refreshing = false;
         if (this._live === live) {
-          if (live.pending) {
-            live.pending = false;
-            this._scheduleWorldRefresh();
-          }
+          this._resumeLiveRefresh();
           live.armPoll();
         }
       }
@@ -286,10 +321,7 @@ class IntentionalPanel extends HTMLElement {
           if (!this._detached) this._render();
           const live = this._live;
           if (live && !live.refreshing) {
-            if (live.pending) {
-              live.pending = false;
-              this._scheduleWorldRefresh();
-            }
+            this._resumeLiveRefresh();
             live.armPoll();
           }
         }
@@ -399,6 +431,7 @@ class IntentionalPanel extends HTMLElement {
       this._alertsError = err.message || String(err);
     } finally {
       this._alertsFetching = false;
+      this._resumeLiveRefresh();
       if (!background) this._alertsBusy = false;
       if (this._workspace === "alert" && !this._detached) this._render();
     }
@@ -421,6 +454,7 @@ class IntentionalPanel extends HTMLElement {
     } finally {
       if (request === this._detailRequest) {
         this._detailFetching = false;
+        this._resumeLiveRefresh();
         if (!background) this._alertsBusy = false;
         if (!this._detached) this._render();
       }

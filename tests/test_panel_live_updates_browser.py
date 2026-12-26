@@ -178,3 +178,56 @@ def test_recipe_picker_updates_in_place_during_live_refresh(page):  # noqa: F811
         "", "binary_sensor.replacement",
     ]
     assert page.evaluate("panel._candidateContents() === before.draft && panel._dirty")
+
+
+def test_push_during_initial_alert_read_queues_one_follow_up(page):  # noqa: F811
+    page.clock.install()
+    page.evaluate("""() => {
+      window.alertReads = 0;
+      const original = api;
+      window.api = (method, path, data) => {
+        if (path !== 'alerts?scope=current') return original(method, path, data);
+        if (++alertReads === 1) return new Promise(resolve => { window.releaseAlerts = resolve; });
+        return {alerts: [], resolved_total: 9};
+      };
+      panel.hass = {...hass, connection: {subscribeMessage: async (cb) => {
+        window.invalidate = cb;
+        return () => {};
+      }}};
+    }""")
+    page.wait_for_function("window.invalidate && !panel._busy")
+    page.get_by_role("button", name="Alerts", exact=True).click()
+    page.wait_for_function("Boolean(window.releaseAlerts)")
+    page.evaluate("for (let i = 0; i < 10; i++) invalidate({})")
+    page.clock.run_for(1000)
+    assert page.evaluate("alertReads") == 1
+    page.evaluate("releaseAlerts({alerts: [], resolved_total: 1})")
+    page.clock.run_for(1000)
+    assert page.evaluate("[alertReads, panel._resolvedAlertTotal]") == [2, 9]
+
+
+def test_failed_subscription_retries_on_ready_and_on_timer(page):  # noqa: F811
+    page.clock.install()
+    page.evaluate("""() => {
+      window.attempts = 0;
+      window.connection = new EventTarget();
+      connection.subscribeMessage = async (receive) => {
+        if (++attempts < 3) throw Error('transient failure');
+        receive({});
+        return () => {};
+      };
+      panel.hass = {...hass, connection};
+    }""")
+    page.wait_for_function("attempts === 1")
+    page.clock.run_for(1000)
+    page.evaluate("""() => {
+      connection.dispatchEvent(new Event('ready'));
+      connection.dispatchEvent(new Event('ready'));
+    }""")
+    page.clock.run_for(1000)
+    assert page.evaluate("attempts") == 2
+    page.clock.run_for(15000)
+    assert page.evaluate("[attempts, panel._live.subscribed]") == [3, True]
+    page.evaluate("connection.dispatchEvent(new Event('ready'))")
+    page.clock.run_for(30000)
+    assert page.evaluate("attempts") == 3
