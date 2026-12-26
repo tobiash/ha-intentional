@@ -113,12 +113,12 @@ from ._engine.simulation import (  # noqa: TID252
     validate_simulation_input,
 )
 from ._engine.yaml_loader import MAX_DOCUMENT_BYTES, RuleLoadError  # noqa: TID252
-from .alerting import (
+from .alerting import (  # noqa: TID252
     AlertNotificationDispatcher,
     alerting_coordinator_key,
     alerting_dispatcher_key,
     alerting_policy_repository_key,
-    alerting_signal,  # noqa: TID252
+    alerting_signal,
 )
 from .automatic_rollback import AutomaticRollback, automatic_rollback_key  # noqa: TID252
 from .const import CONF_RULE_DIR, DEFAULT_RULE_DIR, DOMAIN  # noqa: TID252
@@ -131,10 +131,12 @@ from .document_validation import (  # noqa: TID252
 )
 from .guided_fields import guided_rule_fields  # noqa: TID252
 from .ha_migration import MAX_SOURCE_BYTES, convert_automation, source_fingerprint  # noqa: TID252
-from .publication import publication_key, publication_signal
+from .repair_advisor import repair_spans
 
 MAX_MIGRATION_AUTOMATIONS = 500
 from .lifecycle_writer import LifecycleWriter, lifecycle_writer_key  # noqa: TID252
+from .publication import publication_key, publication_signal
+from .quick_adjust import adjustment_fields, scoped_presentation
 from .room_controls import area_for_target, room_controls_for_engine  # noqa: TID252
 from .rule_files import (  # noqa: TID252
     _delete_rule_file,
@@ -1130,6 +1132,9 @@ class IntentionalValidateView(HomeAssistantView):
             return _error("Request body must include string `contents`", "bad_request", 400)
         rules, findings = validate_document(contents)
         hass = request.app["hass"]
+        repair = {}
+        if data.get("repair_advisor") is True and not findings["errors"]:
+            repair["repair_spans"] = await hass.async_add_executor_job(repair_spans, contents)
         return web.json_response(
             redact_sensitive(
                 {
@@ -1140,6 +1145,7 @@ class IntentionalValidateView(HomeAssistantView):
                     "errors": findings["errors"],
                     "warnings": [*findings["warnings"], *_validation_warnings(hass, rules)],
                     **({"inspection": inspection_rules(rules)} if data.get("inspection") is True else {}),
+                    **repair,
                 }
             ),
             status=(
@@ -1275,8 +1281,6 @@ class IntentionalPresentationView(HomeAssistantView):
     requires_auth = True
 
     async def get(self, request: web.Request) -> web.Response:
-        from ._engine.dashboard_presentation import dashboard_presentation
-
         hass = request.app["hass"]
         engine = _engine_for(hass)
         if engine is None:
@@ -1286,14 +1290,10 @@ class IntentionalPresentationView(HomeAssistantView):
         ):
             return _error("Expected nonempty area, domain, or group filters", "invalid_scope", 400)
 
-        def target_area(target: str) -> str | None:
-            result = area_for_target(hass, target)
-            return result.id if result else None
-
-        result = dashboard_presentation(
-            engine, area=request.query.get("area"), domain=request.query.get("domain"),
-            group=request.query.get("group"), area_for_target=target_area,
-            actual_for_target=hass.states.get, reconciliation=_reconciliation_for(hass),
+        result = scoped_presentation(
+            hass, engine, {key: request.query[key] for key in ("area", "domain", "group") if key in request.query},
+            _reconciliation_for(hass),
+            area_resolver=area_for_target,
         )
         result["runtime_status"] = _runtime_health(hass)["status"]
         result["generated_at"] = datetime.now(UTC).isoformat()
@@ -1313,6 +1313,12 @@ class IntentionalPresentationView(HomeAssistantView):
             target["name"] = state.attributes.get("friendly_name", target["target"]) if state else target["target"]
             area_info = area_for_target(hass, target["target"])
             target["area"] = {"id": area_info.id, "name": area_info.name} if area_info else None
+        if result["capabilities"]["configure"] and hass.services.has_service(DOMAIN, "fire"):
+            scoped_targets = {target for row in result["rules"] for target in row["scope"]["targets"]}
+            result["capabilities"]["quick_adjust"] = {
+                target: fields for target in sorted(scoped_targets)
+                if (fields := adjustment_fields(engine, hass.states.get(target)))
+            }
         return web.json_response(result)
 
 

@@ -131,3 +131,50 @@ def test_live_refresh_targets_only_visible_workspace(page):  # noqa: F811
     page.evaluate("paths.length = 0; invalidate({})")
     page.clock.run_for(60000)
     assert page.evaluate("paths.filter(path => path === 'world' || path === 'alerts?scope=current')") == []
+
+
+def test_recipe_picker_updates_in_place_during_live_refresh(page):  # noqa: F811
+    page.clock.install()
+    page.evaluate("""() => {
+      const connection = {subscribeMessage: async (cb) => {
+        window.invalidate = cb;
+        return () => {};
+      }};
+      window.worldReads = 0;
+      const original = api;
+      window.api = (method, path, data) => {
+        if (path === 'world') worldReads++;
+        return original(method, path, data);
+      };
+      window.connectedHass = {...hass, connection};
+      panel.hass = connectedHass;
+    }""")
+    page.wait_for_function("window.invalidate && !panel._busy")
+    page.clock.run_for(1000)
+    page.get_by_text("Create or import", exact=True).click()
+    page.get_by_role("button", name="Create Rule", exact=True).click()
+    page.get_by_label("Reason", exact=False).fill("Keep my draft")
+    page.get_by_text("Starter recipes", exact=True).click()
+    trigger = page.get_by_label("Motion or occupancy sensor")
+    trigger.select_option("binary_sensor.motion")
+    light = page.get_by_label("Light", exact=True)
+    light.select_option("light.desk")
+    trigger.focus()
+    page.evaluate("""() => {
+      window.before = {worldReads, draft: panel._candidateContents(),
+        trigger: panel.shadowRoot.activeElement};
+      panel.hass = {...connectedHass, states: {...connectedHass.states,
+        'binary_sensor.motion': {...connectedHass.states['binary_sensor.motion'], state: 'unavailable'},
+        'binary_sensor.replacement': {state: 'on', attributes: {device_class: 'occupancy'}},
+      }};
+      invalidate({});
+    }""")
+    page.clock.run_for(300)
+    assert page.evaluate("worldReads - before.worldReads") == 1
+    assert trigger.evaluate("node => node === before.trigger && node === node.getRootNode().activeElement")
+    assert trigger.input_value() == ""
+    assert light.input_value() == "light.desk"
+    assert trigger.locator("option").evaluate_all("options => options.map(o => o.value)") == [
+        "", "binary_sensor.replacement",
+    ]
+    assert page.evaluate("panel._candidateContents() === before.draft && panel._dirty")

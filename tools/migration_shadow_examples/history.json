@@ -1,0 +1,12 @@
+[
+  [
+    {"entity_id":"binary_sensor.hall","state":"off","last_updated":"2026-01-15T17:59:00Z"},
+    {"entity_id":"binary_sensor.hall","state":"on","last_updated":"2026-01-15T18:01:00Z"},
+    {"entity_id":"binary_sensor.hall","state":"off","last_updated":"2026-01-15T18:03:00Z"}
+  ],
+  [
+    {"entity_id":"light.hall","state":"off","last_updated":"2026-01-15T17:59:00Z"},
+    {"entity_id":"light.hall","state":"on","last_updated":"2026-01-15T18:01:00Z"},
+    {"entity_id":"light.hall","state":"off","last_updated":"2026-01-15T18:02:00Z"}
+  ]
+]

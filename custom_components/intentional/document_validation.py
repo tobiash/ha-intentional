@@ -9,6 +9,7 @@ from typing import Any
 
 from ._engine.capabilities import EFFECT_ONLY_DOMAINS
 from ._engine.engine import Engine
+from ._engine.records import Effect
 from ._engine.when_parser import referenced_entities
 from ._engine.yaml_loader import RuleLoadError, load_rules_from_string
 
@@ -258,6 +259,26 @@ def document_policy_findings(rules: list[Any]) -> dict[str, list[dict[str, Any]]
     return {"errors": errors, "warnings": warnings[:MAX_POLICY_WARNINGS]}
 
 
+def _literal_effect_targets(effects: tuple[Effect, ...]) -> list[str]:
+    targets = set()
+    for effect in effects:
+        # The service caller merges target and data, with data taking precedence.
+        value = effect.data.get("entity_id", effect.target.get("entity_id"))
+        if isinstance(value, str):
+            members = [item.strip() for item in value.split(",")]
+            if not all(re.fullmatch(r"[a-z0-9_]+\.[a-z0-9_]+", item) for item in members):
+                continue
+        elif isinstance(value, list):
+            members = value
+        else:
+            continue
+        targets.update(
+            item for item in members
+            if isinstance(item, str) and re.fullmatch(r"[a-z0-9_]+\.[a-z0-9_]+", item)
+        )
+    return sorted(targets)
+
+
 def inspection_rules(rules: list[Any]) -> list[dict[str, Any]]:
     """Describe static links without expanding selectors or evaluating templates."""
     rows = []
@@ -279,6 +300,7 @@ def inspection_rules(rules: list[Any]) -> list[dict[str, Any]]:
             "target": rule.target,
             "dynamic_inputs": any(not selector.entity for selector in observations),
             "dynamic_targets": bool(rule.intent_selectors),
+            "effect_targets": _literal_effect_targets(rule.effects),
             "modifiers": [
                 {"target": target, "operation": op, "fields": sorted(getattr(output, op))}
                 for output, target in [(rule, rule.target), *((selector, "") for selector in rule.intent_selectors)]
