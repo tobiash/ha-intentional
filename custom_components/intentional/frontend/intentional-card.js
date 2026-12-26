@@ -50,6 +50,28 @@ const WORDS = {
 const esc = value => String(value ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;", "<":"&lt;", ">":"&gt;", '"':"&quot;", "'":"&#39;"}[c]));
 const textValue = value => value == null ? "—" : typeof value === "object" ? JSON.stringify(value) : String(value);
 const format = value => esc(textValue(value));
+const ADJUST = {
+  en: {
+    title: "Temporary light adjustment", light: "Light", change: "Adjustment", duration: "Duration",
+    choose: "Choose…", minutes: "min", apply: "Apply adjustment", brightness: "Brightness (%)",
+    unavailable: "Temporary adjustment is unavailable for this scope.",
+    override: "A manual override is already active. See resume status below.",
+    precedence: "Higher-priority rules and limits still apply.",
+    accepted: "Adjustment submitted. Check the light’s resume status below.",
+    failed: "Adjustment rejected. Check the light, scope and existing overrides.",
+  },
+  de: {
+    title: "Licht vorübergehend anpassen", light: "Leuchte", change: "Anpassung", duration: "Dauer",
+    choose: "Auswählen…", minutes: "Min.", apply: "Anpassung anwenden", brightness: "Helligkeit (%)",
+    unavailable: "Vorübergehende Anpassungen sind in diesem Bereich nicht verfügbar.",
+    override: "Eine manuelle Übersteuerung ist bereits aktiv. Siehe Rückkehrstatus unten.",
+    precedence: "Höher priorisierte Regeln und Begrenzungen gelten weiterhin.",
+    accepted: "Anpassung gesendet. Der Rückkehrstatus der Leuchte steht unten.",
+    failed: "Anpassung abgelehnt. Leuchte, Bereich und aktive Übersteuerungen prüfen.",
+  },
+};
+const ADJUST_MINUTES = [5, 15, 30, 60];
+
 const language = (config, hass) => (config?.language === "auto" || !config?.language ? hass?.language : config.language)?.startsWith("de") ? "de" : "en";
 const CSS = `
   :host { display:block; color:var(--primary-text-color,#202124); font:var(--paper-font-body1_-_font-size,14px) var(--paper-font-body1_-_font-family,system-ui); }
@@ -70,6 +92,11 @@ const CSS = `
   dt { color:var(--secondary-text-color,#666); } dd { margin:0; overflow-wrap:anywhere; white-space:pre-wrap; } code { font-size:12px; overflow-wrap:anywhere; } a { color:var(--primary-color,#0288d1); }
   dialog { color:var(--primary-text-color,#202124); background:var(--card-background-color,#fff); border:1px solid var(--divider-color,#ddd); border-radius:18px; padding:0; width:min(680px,calc(100vw - 24px)); max-height:calc(100dvh - 32px); }
   dialog::backdrop { background:rgba(0,0,0,.45); } dialog .content { padding:20px; } .setting button { margin:8px 8px 0 0; }
+  .adjust { border-top:1px solid var(--divider-color,#ddd); padding:12px 0; }
+  .adjust form { display:flex; flex-wrap:wrap; align-items:end; gap:8px; margin-top:8px; }
+  .adjust-field, .adjust label { display:grid; gap:4px; max-width:100%; min-width:0; }
+  .adjust select, .adjust input { max-width:100%; min-height:44px; font:inherit; }
+  .adjust select:focus-visible, .adjust input:focus-visible { outline:3px solid var(--primary-color,#0288d1); }
   @media(max-width:450px) { dialog .content { padding:14px; } dl { grid-template-columns:1fr; gap:4px; } dd { margin-bottom:6px; } }
 `;
 
@@ -81,6 +108,23 @@ class IntentionalCard extends HTMLElement {
     this._dialog = this.shadowRoot.querySelector("dialog");
     this._dialog.addEventListener("close", () => { this._settings = false; this._render(); this.shadowRoot.querySelector('[data-action="open"]')?.focus(); });
     this.shadowRoot.addEventListener("click", event => { const button = event.target.closest("[data-action]"); if (button) void this._action(button); });
+    this.shadowRoot.addEventListener("change", event => {
+      const field = event.target.dataset.adjust;
+      if (!field || field === "brightness") return;
+      this._adjust[field] = event.target.value;
+      if (field === "light") this._adjust.change = "";
+      if (field === "light" || field === "change") this._adjust.brightness = "";
+      this._adjustStatus = "";
+      this._render();
+    });
+    this.shadowRoot.addEventListener("input", event => {
+      if (event.target.dataset.adjust === "brightness") this._adjust.brightness = event.target.value;
+    });
+    this.shadowRoot.addEventListener("submit", event => {
+      if (event.target.id !== "quick-adjust") return;
+      event.preventDefault();
+      void this._applyAdjustment();
+    });
     this.shadowRoot.addEventListener("toggle", event => {
       const key = event.target.dataset?.detail;
       if (key) event.target.open ? this._expanded.add(key) : this._expanded.delete(key);
@@ -93,6 +137,7 @@ class IntentionalCard extends HTMLElement {
     const seconds = config.refresh_seconds ?? 10;
     if (!Number.isFinite(seconds) || seconds < 5 || seconds > 60) throw new Error("refresh_seconds must be between 5 and 60");
     this._config = {...config, refresh_seconds:seconds}; this._epoch++; this._data = null; this._error = ""; this._settings = false; this._expanded.clear();
+    this._adjust = {}; this._adjustStatus = "";
     this.shadowRoot.querySelector("#inline").replaceChildren(); this.shadowRoot.querySelector("#dialog-content").replaceChildren();
     clearTimeout(this._timer); this._render(); void this._refresh();
   }
@@ -119,6 +164,9 @@ class IntentionalCard extends HTMLElement {
       const data = await this._request;
       if (epoch !== this._epoch || !this.isConnected) return;
       if (data.schema_version !== 1 || !Array.isArray(data.rules) || !Array.isArray(data.targets)) throw new Error("Unsupported presentation response");
+      if (this._adjust.light && !Object.hasOwn(data.capabilities?.quick_adjust || {}, this._adjust.light)) {
+        this._adjust = {}; this._adjustStatus = "";
+      }
       this._data = data; this._error = "";
     } catch (_error) { if (epoch === this._epoch) this._error = this._t("stale"); }
     finally {
@@ -141,9 +189,67 @@ class IntentionalCard extends HTMLElement {
       (row.scope.outside_targets.length ? `<p class="note warn">${esc(this._t("outside"))}: ${esc(row.scope.outside_targets.join(", "))}</p>` : "") +
       (row.scope.non_target_effects ? `<p class="note warn">${esc(this._t("non_target"))}</p>` : "");
   }
+  _adjustmentWords() { return ADJUST[language(this._config, this._hass)]; }
+  _adjustmentReady() {
+    return this._data?.capabilities.configure && this._hass?.user?.is_admin === true &&
+      this._data.global_enabled && this._data.runtime_status === "ok" && !this._error && !this._busy;
+  }
+  _adjustmentContent() {
+    if (!this._data.capabilities.configure || !this._hass?.user?.is_admin) return "";
+    const words = this._adjustmentWords();
+    const available = this._data.capabilities.quick_adjust || {};
+    const targets = this._data.targets.filter(row => Object.hasOwn(available, row.target));
+    const {light, change, duration, brightness} = this._adjust;
+    const target = targets.find(row => row.target === light);
+    const blocked = target?.manual_override || target?.dismissed_rule_ids?.length;
+    const option = (value, label, selected) => `<option value="${esc(value)}" ${selected === value ? "selected" : ""}>${esc(label)}</option>`;
+    const select = (field, options, selected, disabled) => `<div class="adjust-field"><label for="adjust-${field}">${esc(words[field])}</label><select id="adjust-${field}" data-adjust="${field}" required ${disabled ? "disabled" : ""}>${option("", words.choose, selected)}${options}</select></div>`;
+    const ready = this._adjustmentReady();
+    return `<section class="adjust"><strong>${esc(words.title)}</strong>
+      ${!targets.length ? `<p class="note">${esc(words.unavailable)}</p>` : `<form id="quick-adjust">
+        ${select("light", targets.map(row => option(row.target, row.name ? `${row.name} (${row.target})` : row.target, light)).join(""), light, !ready)}
+        ${select("change", target ? ["on", "off", ...(available[light].includes("brightness_pct") ? ["brightness"] : [])].map(value => option(value, value === "brightness" ? words.brightness : this._t(value), change)).join("") : "", change, !ready || !target || blocked)}
+        ${change === "brightness" && target && available[light].includes("brightness_pct") ? `<label>${esc(words.brightness)}<input data-adjust="brightness" type="number" min="1" max="100" step="1" required value="${esc(brightness || "")}" ${!ready || blocked ? "disabled" : ""}></label>` : ""}
+        ${select("duration", ADJUST_MINUTES.map(value => option(String(value), value + " " + words.minutes, duration)).join(""), duration, !ready || !target || blocked)}
+        <button data-adjust="submit" type="submit" ${!ready || !target || blocked || !change || !duration ? "disabled" : ""}>${esc(words.apply)}</button>
+      </form><p class="note">${esc(words[blocked ? "override" : ready ? "precedence" : "unavailable"])}</p>`}
+      <div role="status">${this._adjustStatus ? esc(words[this._adjustStatus]) : ""}</div></section>`;
+  }
+  async _applyAdjustment() {
+    if (!this._adjustmentReady()) return;
+    const {light, change, duration, brightness} = this._adjust;
+    const row = this._data.targets.find(target => target.target === light);
+    const available = this._data.capabilities.quick_adjust || {};
+    if (!row || !Object.hasOwn(available, light) || row.manual_override || row.dismissed_rule_ids?.length ||
+        !ADJUST_MINUTES.includes(Number(duration))) return;
+    const fields = available[light];
+    const percent = Number(brightness);
+    let adjustment;
+    if (fields.includes("state") && ["on", "off"].includes(change)) adjustment = {state: change};
+    else if (fields.includes("brightness_pct") && change === "brightness" &&
+             Number.isInteger(percent) && percent >= 1 && percent <= 100) adjustment = {brightness_pct: percent};
+    else return;
+    const epoch = this._epoch;
+    this._busy = true; this._adjustStatus = "";
+    this._render();
+    try {
+      await this._hass.callService("intentional", "fire", {
+        target: light, ...adjustment, ttl: Number(duration) * 60, resume: "timed",
+        dashboard_scope: Object.fromEntries(new URLSearchParams(this._query())),
+      });
+      if (epoch === this._epoch) this._adjustStatus = "accepted";
+    } catch {
+      if (epoch === this._epoch) this._adjustStatus = "failed";
+    } finally {
+      if (this._pending) await this._request.catch(() => {});
+      await this._refresh();
+      this._busy = false;
+      this._render();
+    }
+  }
   _details() {
     if (!this._data) return `<p role="status">${esc(this._t(this._error ? "unavailable" : "loading"))}</p>`;
-    return this._data.rules.map(row => `<details class="rule" data-detail="${esc(row.rule_id)}" ${this._expanded.has(row.rule_id) ? "open" : ""}>
+    return this._adjustmentContent() + this._data.rules.map(row => `<details class="rule" data-detail="${esc(row.rule_id)}" ${this._expanded.has(row.rule_id) ? "open" : ""}>
       <summary><strong>${esc(row.name || row.rule_id)}</strong> <span class="pill">${esc(this._t(row.presentation_state))}</span>${row.scope.shared ? `<span class="pill warn">${esc(this._t("shared"))}</span>` : ""}
       <span class="purpose">${esc(row.reason || this._t("no_description"))}</span><small>${[...new Set(row.variants.flatMap(v => v.requests.filter(r => row.scope.targets.includes(r.target)).map(r => this._requestText(r.desired))))].join(" · ")}</small></summary>
       <div class="rule-body">${this._scope(row)}${row.notes ? `<p>${esc(row.notes)}</p>` : ""}
@@ -183,6 +289,7 @@ class IntentionalCard extends HTMLElement {
     }
     const focused = this.shadowRoot.activeElement;
     const focusAction = focused?.dataset.action, focusRule = focused?.dataset.rule;
+    const focusAdjust = focused?.dataset.adjust;
     const focusDetail = focused?.tagName === "SUMMARY" ? focused.parentElement.dataset.detail : null;
     const scroll = this._dialog.scrollTop;
     const title = this._config.title || this._t("automation");
@@ -196,6 +303,10 @@ class IntentionalCard extends HTMLElement {
     this.shadowRoot.querySelector("#inline").innerHTML = inline ? `<div class="content">${content}</div>` : "";
     this.shadowRoot.querySelector("#dialog-content").innerHTML = inline ? "" : content;
     if (focusAction) [...this.shadowRoot.querySelectorAll("[data-action]")].find(el => el.dataset.action === focusAction && el.dataset.rule === focusRule)?.focus({preventScroll:true});
+    if (focusAdjust) {
+      const control = this.shadowRoot.querySelector(`[data-adjust="${focusAdjust}"]`);
+      (control?.disabled ? this.shadowRoot.querySelector('[data-action="settings"]') : control)?.focus({preventScroll:true});
+    }
     if (focusDetail) [...this.shadowRoot.querySelectorAll("details[data-detail]")].find(el => el.dataset.detail === focusDetail)?.querySelector("summary")?.focus({preventScroll:true});
     this._dialog.scrollTop = scroll;
   }
