@@ -1447,6 +1447,7 @@ class IntentionalPanel extends HTMLElement {
     const run = this._activeRepair();
     const dependencies = run ? repairDependencies(run.inspection) : new Map();
     const findings = [...dependencies].filter(([id]) => repairState(this._hass, id));
+    const dynamicTargets = run?.inspection.inspection.some(rule => rule.dynamic_targets);
     const outputs = [...dependencies].filter(([, ref]) => ref.output);
     const stale = run && this._world?.rule_generation && this._world.rule_generation !== run.document.generation;
     const evidence = this._hass?.user?.is_admin === true ? run?.evidence : null;
@@ -1458,7 +1459,7 @@ class IntentionalPanel extends HTMLElement {
           this._hass?.states ? "No unavailable or invisible authored references found." : "HA state snapshot unavailable."}</p>
         ${findings.map(([id, ref]) => {
           const spans = Object.hasOwn(run.spans || {}, id) ? run.spans[id] : [];
-          const options = repairCandidates(this._hass, id, spans, dependencies);
+          const options = repairCandidates(this._hass, id, spans, dependencies, dynamicTargets);
           const key = `repair-replacement-${id}`;
           return `<div>
             <strong>${escapeHtml(id)}</strong> · ${repairState(this._hass, id)}
@@ -1472,8 +1473,9 @@ class IntentionalPanel extends HTMLElement {
                   ${options.map(option => `<option value="${escapeHtml(option)}" ${run.choices.get(id) === option ? "selected" : ""}>${escapeHtml(option)}</option>`).join("")}
                 </select>
                 <button class="secondary" data-action="repair-draft" data-target="${escapeHtml(id)}" data-select="${key}">Create repair draft</button>` :
-                `<p>${!run.spans ? "Repair data unavailable." : spans.length
-                  ? "No available replacement matches the required capabilities."
+                `<p>${!run.spans ? "Repair data unavailable." : spans.length && dynamicTargets
+                  ? "Target selectors may already control the replacement. Edit the YAML manually."
+                  : spans.length ? "No available replacement matches the required capabilities."
                   : "This reference needs a manual YAML edit."}</p>`}
           </div>`;
         }).join("")}
@@ -1510,8 +1512,9 @@ class IntentionalPanel extends HTMLElement {
     if (!run || this._dirty || this._busy ||
         (this._world?.rule_generation && this._world.rule_generation !== run.document.generation)) return;
     const spans = Object.hasOwn(run.spans || {}, target) ? run.spans[target] : [];
+    const dynamicTargets = run.inspection.inspection.some(rule => rule.dynamic_targets);
     if (!repairState(this._hass, target) ||
-        !repairCandidates(this._hass, target, spans, repairDependencies(run.inspection)).includes(replacement)) {
+        !repairCandidates(this._hass, target, spans, repairDependencies(run.inspection), dynamicTargets).includes(replacement)) {
       run.message = "Choose a currently available, compatible replacement.";
       this._render();
       return;
@@ -3947,8 +3950,8 @@ function buildRuleViewModels(rules, world, states) {
 
 function repairDependencies(inspection) {
   const dependencies = new Map();
-  for (const { inputs, target, rule_id } of inspection.inspection) {
-    for (const id of [...inputs, target]) {
+  for (const { inputs, target, rule_id, effect_targets = [] } of inspection.inspection) {
+    for (const id of [...inputs, target, ...effect_targets]) {
       if (!/^[a-z0-9_]+\.[a-z0-9_]+$/.test(id || "")) continue;
       if (!dependencies.has(id)) dependencies.set(id, { rules: new Set(), output: false });
       const entry = dependencies.get(id);
@@ -3966,8 +3969,8 @@ function repairState(hass, id) {
   return entity.state === "unavailable" ? "Unavailable" : "";
 }
 
-function repairCandidates(hass, id, spans, dependencies) {
-  if (!Array.isArray(spans) || !spans.length) return [];
+function repairCandidates(hass, id, spans, dependencies, dynamicTargets) {
+  if (dynamicTargets || !Array.isArray(spans) || !spans.length) return [];
   const domain = id.split(".")[0];
   const brightness = spans.some(span => span.fields.some(field => field.startsWith("brightness")));
   return Object.entries(hass?.states || {}).filter(([candidate, state]) =>

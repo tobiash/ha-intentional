@@ -2,20 +2,26 @@
 
 import pytest
 
+from custom_components.intentional.document_validation import inspection_rules, validate_document
 from custom_components.intentional.repair_advisor import repair_spans
 from tests.test_frontend_browser import CHROMIUM, page  # noqa: F401
 
 pytestmark = pytest.mark.skipif(not CHROMIUM, reason="system Chromium is required")
 
 
-def _open_advisor(page, *, admin=False):  # noqa: F811
-    contents = page.evaluate("rules")
-    page.evaluate("""({spans, admin}) => {
+def _open_advisor(page, *, admin=False, extra="", count=2):  # noqa: F811
+    contents = page.evaluate("extra => rules += extra", extra)
+    inspection = None
+    if extra:
+        loaded, findings = validate_document(contents)
+        assert not findings["errors"]
+        inspection = inspection_rules(loaded)
+    page.evaluate("""({spans, admin, inspection}) => {
       const original = api;
       window.calls = [];
       window.api = async (method, path, body) => {
         calls.push({method, path, body});
-        if (body?.inspection) return {inspection: [{
+        if (body?.inspection) return {inspection: inspection ?? [{
           id: 'occupied', rule_id: 'occupied', enabled: true,
           inputs: ['binary_sensor.motion', 'sensor.hidden'], target: 'light.desk', modifiers: []
         }]};
@@ -40,13 +46,13 @@ def _open_advisor(page, *, admin=False):  # noqa: F811
       hass.states['switch.good'] = {state: 'off', attributes: {}};
       hass.states['binary_sensor.motion'].state = 'unknown';
       panel.hass = hass;
-    }""", {"spans": repair_spans(contents), "admin": admin})
+    }""", {"spans": repair_spans(contents), "admin": admin, "inspection": inspection})
     page.get_by_role("button", name="Inspect rules").click()
     assert page.evaluate("calls.every(call => !call.body?.repair_advisor && !call.path.startsWith('decision_log'))")
     scan = page.get_by_role("button", name="Check references")
     scan.focus()
     scan.press("Enter")
-    page.get_by_text("2 references need attention.").wait_for()
+    page.get_by_text(f"{count} references need attention.").wait_for()
     assert scan.evaluate("node => node === node.getRootNode().activeElement")
 
 
@@ -102,3 +108,22 @@ def test_one_rule_handoff_does_not_imply_contention(page):  # noqa: F811
       {target: 'switch.one', timestamp_ms: 40, kind: 'service_applied', rule_id: 'a'}
     ], 'switch.one', 0, 60)""")
     assert summary == "3 recorded control changes"
+
+
+def test_selector_collision_requires_manual_repair(page):  # noqa: F811
+    _open_advisor(page, extra="    select: [{domain: light, state: on}]\n", count=1)
+    assert page.get_by_text("Target selectors may already control the replacement.", exact=False).is_visible()
+    assert page.get_by_label("Replacement for light.desk").count() == 0
+    page.evaluate("panel._draftRepair('light.desk', 'light.good')")
+    assert page.evaluate("!panel._dirty && panel._screen === 'inspection'")
+    assert page.get_by_role("button", name="Open YAML editor").is_visible()
+
+
+def test_missing_literal_effect_target_is_an_authored_reference(page):  # noqa: F811
+    _open_advisor(page, extra="""- id: effect-only
+  while: {binary_sensor.motion: on}
+  effect: {service: switch.turn_off, target: {entity_id: switch.hidden}}
+""")
+    assert page.get_by_text("switch.hidden", exact=True).is_visible()
+    assert page.get_by_text("effect-only", exact=True).count() >= 1
+    assert page.get_by_label("Replacement for switch.hidden").count() == 0

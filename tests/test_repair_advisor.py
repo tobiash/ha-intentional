@@ -63,3 +63,25 @@ async def test_validate_returns_repair_spans_only_on_request(monkeypatch):
     assert response.status == 200
     assert json.loads(response.body)["repair_spans"] == repair_spans(SOURCE)
     hass.async_add_executor_job.assert_awaited_once_with(repair_spans, SOURCE)
+
+
+def test_inspection_extracts_literal_effect_targets_without_exposing_payloads():
+    from custom_components.intentional.document_validation import (
+        inspection_rules,
+        validate_document,
+    )
+
+    contents = """- id: effects
+  while: {binary_sensor.motion: on}
+  effect:
+    - service: switch.turn_off
+      target: {entity_id: [switch.one, switch.two, "{{ 'switch.dynamic' }}"]}
+    - service: switch.turn_on
+      target: {entity_id: switch.overridden}
+      data: {entity_id: "switch.three, switch.four", sensitive_payload: private}
+"""
+    rules, findings = validate_document(contents)
+    assert not findings["errors"]
+    rows = inspection_rules(rules)
+    assert rows[0]["effect_targets"] == ["switch.four", "switch.one", "switch.three", "switch.two"]
+    assert "private" not in repr(rows)
